@@ -15,12 +15,11 @@ releases, and only the maintainer runs it.
 You need, on the Mac you release from:
 
 1. **Xcode 26** (for the icon compiler and `notarytool`) and the **GitHub CLI**, signed in: `gh auth login`.
-2. **The Developer ID Application certificate** for team `62TSR9B3L6`, in the login keychain.
-   `security find-identity -v -p codesigning` should list `Developer ID Application: Luan Gjokaj (62TSR9B3L6)`.
+2. The fork publisher’s Developer ID Application certificate. Set `NIMBRA_UPDATE_TEAM` to its ten-character team ID. The release script verifies the signer against this ID.
 3. **A notarytool profile** for the same team, saved in the keychain:
 
    ```sh
-   xcrun notarytool store-credentials nimbra --apple-id <your Apple ID> --team-id 62TSR9B3L6
+   xcrun notarytool store-credentials nimbra --apple-id <your Apple ID> --team-id "$NIMBRA_UPDATE_TEAM"
    ```
 
    It asks for an app-specific password (appleid.apple.com › Sign-In and Security › App-Specific Passwords).
@@ -28,9 +27,11 @@ You need, on the Mac you release from:
 4. **`~/.config/nimbra/build.env`** (mode 600, never in the repo):
 
    ```sh
-   NIMBRA_POSTHOG_KEY=phc_…        # the PostHog project key; release builds carry it (see Telemetry in docs/privacy.md)
+   NIMBRA_UPDATE_TEAM=YOURTEAMID      # the team that signs the fork's updates
    NIMBRA_NOTARY_PROFILE=nimbra    # the notarytool profile above (default: nimbra)
    ```
+
+Release from the pinned mail engine. If `scripts/local-core.sh status` reports `local`, run `scripts/local-core.sh off` and check the tracked `Cargo.lock` before starting. The packagers verify the entire patched engine, resolve Cargo with `--locked`, and take the executable named by Cargo's build output. When updating the engine pin or its patch, derive the release tree digest from a fresh checkout of that revision with the checked patch and the repository LICENSE in the crate.
 
 ## What the command does
 
@@ -39,12 +40,12 @@ pushed until the notarized disk image exists, so a failed run leaves nothing hal
 `Cargo.toml` is put back).
 
 1. **Checks** that you're on `main`, it's clean (except `CHANGELOG.md`) and up to date with GitHub, CI passed for
-   this commit, the version is newer than the last release, and `gh`, the notary profile and the PostHog key work.
+   this commit, the version is newer than the last release, and `gh`, the notary profile and the signing team are configured.
 2. **Changelog.** If `CHANGELOG.md` already has a section for the version, it's used as it is. If not, one is drafted
    from the commits since the last release, `feat:` under New and `fix:`/`perf:` under Fixed, and the script waits
    for you to edit it (it opens `$EDITOR` if set).
-3. **Version.** Sets it in `Cargo.toml` and `Cargo.lock`.
-4. **App.** Builds `Nimbra.app` (`scripts/bundle-macos.sh`) with the PostHog key, signs it for distribution
+3. **Version.** Bumps only the desktop package entry in the tracked manifest and lockfile. The script checks both files against this exact edit before staging.
+4. **App.** Builds `Nimbra.app` (`scripts/bundle-macos.sh`) and signs it for distribution
    (hardened runtime, secure timestamp: `scripts/sign-macos.sh`), and notarizes and staples it
    (`scripts/notarize-macos.sh`). Export `NIMBRA_PROVISIONING_PROFILE` first to ship notifications that show the
    sender in place of the app's icon ([Developing](development.md#building)).
@@ -86,18 +87,13 @@ point to, so the README links to the Releases page.
 
 ### Updates
 
-Each release also gets a `latest.json` (its version, the DMG's address and SHA-256, and the release page). The website
-serves the newest release's copy, alphas included, at `https://nimbra.me/releases/latest.json`, and release builds of
-the app check it (`src/update.rs`). A release reaches installed apps within a few minutes of being published and an app
-check after that. Only builds made with `NIMBRA_RELEASE=1` know the address; any other build never updates.
+The macOS build reads the manifest attached to the fork’s latest stable release. It verifies the versioned download URL, SHA-256, Developer ID team, bundle identifier and notarization. The first check runs a minute after launch, then every six hours while running. After downloading an update, the app offers to restart. Development builds skip these checks. [Stable update feed](https://github.com/kolengri/nimbra-desktop/releases/latest/download/latest.json)
 
 ### Sign-in clients
 
-A release build includes the Google and Microsoft OAuth clients from `~/.config/nimbra/oauth.env`, so that people who
-download Nimbra can add those accounts without setting up their own. The bundle script reads the three
-`NIMBRA_*_CLIENT_*` lines from that file when `NIMBRA_RELEASE=1` and stops if one is missing. None of them is secret
-(Google treats a desktop app's client secret as public, and sign-in uses PKCE), but the file still stays out of the
-repo.
+The client ships the Nimbra workspace URL and Supabase publishable key. Store the Google and Microsoft web registrations in the workspace server's Edge Function secrets. Users authorize a provider from **Add account**. [Workspace configuration](workspace.md)
+
+To preserve existing direct OAuth grants across an upgrade, explicitly set `NIMBRA_DESKTOP_OAUTH_ENV` to an external `oauth.env` with the original **Google Desktop app** registration (`NIMBRA_GOOGLE_CLIENT_ID` and `NIMBRA_GOOGLE_CLIENT_SECRET`) and/or **Microsoft public/native client** registration (`NIMBRA_MICROSOFT_CLIENT_ID`). The packager embeds these selected values in the executable. Google distributes the installed-app secret to each client. Confirm the application type and ownership in the provider console. Keep all confidential Web application registrations in Edge secrets. Both desktop bundlers use this file allowlist. Without the file, the account recovery flow can reconnect a saved mailbox using its Nimbra profile.
 
 ## Versions
 
@@ -146,13 +142,11 @@ stable release.
 - **The notary profile doesn't work.** Run `xcrun notarytool history --keychain-profile nimbra`; if it fails, save the
   profile again (setup step 3). The keychain item can't be read while the screen is locked.
 - **It stopped after the tag was pushed** (the GitHub Release failed). Publish it by hand:
-  `gh release create v<version> dist/Nimbra-<version>.dmg dist/Nimbra.dmg dist/SHA256SUMS.txt --title "Nimbra <version>" --notes-file dist/notes.md`.
+  `gh release create v<version> dist/Nimbra-<version>.dmg dist/Nimbra.dmg dist/SHA256SUMS.txt dist/latest.json --title "Nimbra <version>" --notes-file dist/notes.md`.
 - **A release went out broken.** Don't delete or move its tag. Fix the problem and release the next patch version.
 
 ## Later
 
-- **Automatic updates** with [Sparkle](https://sparkle-project.org): the release would also publish an update feed,
-  and Nimbra would check it and offer new versions.
 - **Homebrew:** `brew install --cask nimbra`, once releases are public.
 - **Releasing from GitHub Actions** instead of a Mac: the same script on a macOS runner, with the certificate, the
-  notary credentials and the PostHog key as repository secrets.
+  notary credentials as repository secrets.

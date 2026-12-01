@@ -21,6 +21,9 @@ const KEY: Option<&str> = option_env!("NIMBRA_POSTHOG_KEY");
 
 /// Counts this launch, off the main thread. Does nothing when counting is off or not built in.
 pub fn opened(enabled: bool) {
+    if cfg!(windows) {
+        return;
+    }
     let Some(key) = KEY.map(str::trim).filter(|k| k.starts_with("phc_")) else {
         return;
     };

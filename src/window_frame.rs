@@ -61,8 +61,7 @@ pub fn clamp(saved: Frame, displays: &[Frame], min: (f32, f32)) -> Option<Frame>
 }
 
 fn path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    Some(PathBuf::from(home).join("Library/Application Support/Nimbra/window.json"))
+    crate::system::data_file("window.json")
 }
 
 /// Test copies and screenshots open where they are told and leave the real one alone.

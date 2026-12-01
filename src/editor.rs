@@ -176,7 +176,7 @@ pub use nimbra_core::composing::{
 mod platform {
     use super::{EditorEvent, UnboundedSender, page, parse};
     use wry::dpi::{LogicalPosition, LogicalSize};
-    use wry::{DragDropEvent, NewWindowResponse, Rect, WebView, WebViewBuilder};
+    use wry::{DragDropEvent, NewWindowResponse, Rect, WebView};
 
     pub struct EditorView {
         view: WebView,
@@ -190,7 +190,13 @@ mod platform {
             getrandom::getrandom(&mut nonce).ok()?;
             let nonce: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
             let drops = events.clone();
-            let view = WebViewBuilder::new()
+            #[cfg(target_os = "macos")]
+            let builder = wry::WebViewBuilder::new();
+            #[cfg(windows)]
+            let mut context = crate::windows_platform::webview_context()?;
+            #[cfg(windows)]
+            let builder = crate::windows_platform::webview_builder(&mut context);
+            let view = builder
                 .with_html(page(&nonce))
                 .with_incognito(true)
                 .with_devtools(false)

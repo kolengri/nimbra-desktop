@@ -1,0 +1,22 @@
+project_id = "nimbra-workspace"
+
+[auth.email.template.confirmation]
+subject = "Confirm your Nimbra profile"
+content_path = "./supabase/templates/confirmation.html"
+
+[functions.profile-confirmation]
+verify_jwt = false
+
+# calendar-api verifies each access token with Supabase Auth. The OAuth callback
+# receives the provider's authorization response and validates its one-time state.
+[functions.calendar-api]
+verify_jwt = false
+
+[functions.calendar-oauth]
+verify_jwt = false
+
+[functions.mail-api]
+verify_jwt = false
+
+[functions.mail-oauth]
+verify_jwt = false

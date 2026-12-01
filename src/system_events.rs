@@ -168,6 +168,11 @@ impl Nimbra {
     /// Nimbra › Check for Updates…, and the button in Settings › About: checks now, even
     /// with automatic updates off, and says what it found.
     pub(super) fn check_for_updates(&mut self, cx: &mut Context<Self>) {
+        if cfg!(windows) {
+            self.notice = Some("Windows App Installer manages updates for Nimbra.".into());
+            cx.notify();
+            return;
+        }
         // The sample shows what a check says when there is nothing newer, after a moment
         // of checking.
         if self.is_demo() {

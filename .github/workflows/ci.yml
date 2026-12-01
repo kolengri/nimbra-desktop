@@ -13,6 +13,21 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  provider-services:
+    name: Mail and calendar providers
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.9.8
+      - name: Test calendar authorization and providers
+        working-directory: supabase/functions/calendar-api
+        run: deno test --frozen --allow-env edge_test.ts providers_test.ts
+      - name: Test mailbox OAuth
+        working-directory: supabase/functions/mail-api
+        run: deno test --frozen --allow-env broker_test.ts
+
   check:
     name: Format, lint and test
     runs-on: macos-latest
@@ -40,8 +55,18 @@ jobs:
               ;;
           esac
       # Cargo builds gpui from third_party/gpui: gpui 0.2.2 from crates.io plus patches/gpui.patch.
+      - name: Install portal build dependencies
+        run: npm ci --prefix portal --no-audit --no-fund
+      - name: Test provider return to the device workspace
+        run: npm test --prefix portal
+      - name: Test desktop registration packaging
+        run: node --test scripts/desktop-oauth.test.mjs
       - name: Make the patched GPUI
         run: scripts/gpui-patch.sh sync
+      - name: Prepare the pinned mail engine
+        run: mail-oauth/prepare-core.sh desktop
+      - name: Check release engine isolation and version updates
+        run: scripts/test-release-engine.sh
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -52,5 +77,9 @@ jobs:
         run: cargo fmt --check
       - name: Lint
         run: cargo clippy --all-targets
+      - name: Test device sync
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/desktop/target
+        run: cargo test --manifest-path device-sync/Cargo.toml --locked --features uniffi --lib
       - name: Test
         run: cargo test

@@ -1,0 +1,5 @@
+[crates.device_sync.bindings.kotlin]
+package_name = "uniffi.device_sync"
+cdylib_name = "device_sync"
+kotlin_target_version = "2.2.20"
+java_8_compatible = true

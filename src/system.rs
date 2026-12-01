@@ -112,3 +112,16 @@ pub fn opens_at_login() -> bool {
 pub fn set_open_at_login(_on: bool) -> Result<(), String> {
     Err("Open at login is only available on macOS for now.".into())
 }
+
+/// A desktop preference stored alongside the engine's settings.
+pub fn data_file(name: &str) -> Option<std::path::PathBuf> {
+    if let Some(dir) = nimbra_core::paths::data_dir() {
+        return Some(dir.join(name));
+    }
+    let home = std::env::var_os("HOME")?;
+    Some(
+        std::path::PathBuf::from(home)
+            .join("Library/Application Support/Nimbra")
+            .join(name),
+    )
+}

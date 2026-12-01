@@ -1,4 +1,4 @@
-//! Nimbra's own updates. A release build checks `nimbra.me/releases/latest.json` a minute
+//! Nimbra's own updates. A release build checks the fork’s GitHub release manifest a minute
 //! after it opens and then every few hours. When there is a newer version it downloads the
 //! disk image, checks it, and keeps the new Nimbra.app ready in its caches; the sidebar then
 //! offers a restart, and the new app takes the old one's place when Nimbra quits.
@@ -22,19 +22,14 @@ use sha2::{Digest, Sha256};
 
 /// Where release builds read the newest version from (set by `scripts/bundle-macos.sh`).
 const FEED: Option<&str> = option_env!("NIMBRA_UPDATE_FEED");
-/// Only downloads from Nimbra's own GitHub releases are fetched.
-const DOWNLOADS: &str = "https://github.com/nimbra-mail/desktop/releases/download/";
-/// Where the releases were before the repo moved to the nimbra-mail organization. GitHub
-/// redirects it to `DOWNLOADS`, and 0.1.4 and older only accept it, so feeds keep using it
-/// until those versions are gone.
-const LEGACY_DOWNLOADS: &str = "https://github.com/luangjokaj/nimbra/releases/download/";
-/// The signature an update must carry: Apple's Developer ID chain, this team's leaf.
-const REQUIREMENT: &str = "anchor apple generic and certificate leaf[subject.OU] = \"62TSR9B3L6\"";
+const DOWNLOADS: &str = "https://github.com/kolengri/nimbra-desktop/releases/download/";
+/// The release build pins the fork maintainer's Apple Developer team.
+const TEAM: Option<&str> = option_env!("NIMBRA_UPDATE_TEAM");
 /// A disk image bigger than this is not Nimbra.
 const MAX_DOWNLOAD: u64 = 300 * 1024 * 1024;
 
 /// Where each version's release notes are, by its tag.
-const RELEASE_NOTES: &str = "https://nimbra.me/release-notes#v";
+const RELEASE_NOTES: &str = "https://github.com/kolengri/nimbra-desktop/releases/tag/v";
 
 /// The release notes of `version` on the website.
 pub fn release_notes(version: &str) -> String {
@@ -113,21 +108,27 @@ fn report(reporter: &Reporter, progress: Option<Progress>) {
 
 /// Whether this build can update itself at all.
 pub fn enabled() -> bool {
-    FEED.is_some() && bundle().is_some()
+    cfg!(target_os = "macos") && FEED.is_some() && TEAM.is_some() && bundle().is_some()
 }
 
 /// The installed Nimbra.app this process runs from.
 pub fn bundle() -> Option<PathBuf> {
+    if cfg!(windows) {
+        return None;
+    }
     let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
     // …/Nimbra.app/Contents/MacOS/nimbra
     let app = exe.parent()?.parent()?.parent()?.to_path_buf();
     (app.extension().is_some_and(|e| e == "app")).then_some(app)
 }
 
-/// Where a downloaded update waits: `~/Library/Caches/Nimbra/update`.
+/// Where a downloaded update waits: `~/Library/Caches/NimbraFork/update`.
 fn work_dir() -> Option<PathBuf> {
+    if cfg!(windows) {
+        return None;
+    }
     let home = std::env::var_os("HOME")?;
-    Some(Path::new(&home).join("Library/Caches/Nimbra/update"))
+    Some(Path::new(&home).join("Library/Caches/NimbraFork/update"))
 }
 
 /// The new app, once it is downloaded and checked.
@@ -137,6 +138,9 @@ fn staged_app() -> Option<PathBuf> {
 
 /// The version waiting in the caches, if one is (and it is newer than this one).
 pub fn staged() -> Option<String> {
+    if !enabled() {
+        return None;
+    }
     let app = staged_app()?;
     let version = version_of(&app)?;
     newer(&version, env!("CARGO_PKG_VERSION")).then_some(version)
@@ -161,10 +165,7 @@ fn checked(manifest: Manifest) -> Result<Manifest> {
     if !numbers {
         bail!("the update's version is not a version");
     }
-    let ours = [DOWNLOADS, LEGACY_DOWNLOADS]
-        .iter()
-        .any(|base| manifest.url.starts_with(base));
-    if !ours || manifest.url.contains("..") {
+    if manifest.url != format!("{DOWNLOADS}v{0}/Nimbra-{0}.dmg", manifest.version) {
         bail!("the update is not from Nimbra's releases");
     }
     if manifest.sha256.len() != 64 || !manifest.sha256.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -184,17 +185,14 @@ pub fn check(reporter: &Reporter) -> Result<Option<String>> {
 }
 
 fn check_reporting(reporter: &Reporter) -> Result<Option<String>> {
-    let feed = std::env::var("NIMBRA_UPDATE_FEED")
-        .ok()
-        .or(FEED.map(str::to_string))
-        .ok_or_else(|| anyhow!("this build does not update itself"))?;
+    let feed = FEED.ok_or_else(|| anyhow!("this build does not update itself"))?;
     let install = bundle().ok_or_else(|| anyhow!("not running from Nimbra.app"))?;
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(15))
         .timeout(Duration::from_secs(600))
         .build();
     let manifest: Manifest = agent
-        .get(&feed)
+        .get(feed)
         .call()
         .context("asking for the newest version")?
         .into_json()
@@ -296,7 +294,7 @@ fn fetch_and_unpack(
         ])
         .arg(&mount)
         .arg(&dmg))?;
-    let staged = work.join("Nimbra.app");
+    let staged = work.join("candidate.app");
     let copied = run(Command::new("/usr/bin/ditto")
         .arg(mount.join("Nimbra.app"))
         .arg(&staged));
@@ -308,15 +306,7 @@ fn fetch_and_unpack(
     let _ = std::fs::remove_file(&dmg);
 
     // Signed by this team, notarized, and the version it says it is.
-    run(Command::new("/usr/bin/codesign")
-        .args(["--verify", "--deep", "--strict", "-R"])
-        .arg(format!("={REQUIREMENT}"))
-        .arg(&staged))
-    .context("the update is not signed by Nimbra")?;
-    run(Command::new("/usr/sbin/spctl")
-        .args(["--assess", "--type", "execute"])
-        .arg(&staged))
-    .context("the update is not notarized")?;
+    verify_signature(&staged)?;
     if version_of(&staged).as_deref() != Some(manifest.version.as_str()) {
         bail!("the update is not version {}", manifest.version);
     }
@@ -328,6 +318,21 @@ fn fetch_and_unpack(
         .args(["-d", "-r", "com.apple.quarantine"])
         .arg(&staged))
     .context("clearing the update's quarantine")?;
+    std::fs::rename(&staged, work.join("Nimbra.app")).context("staging the verified update")?;
+    Ok(())
+}
+
+fn verify_signature(app: &Path) -> Result<()> {
+    let team = TEAM.ok_or_else(|| anyhow!("this build has no update signing team"))?;
+    run(Command::new("/usr/bin/codesign")
+        .args(["--verify", "--deep", "--strict", "-R"])
+        .arg(format!("=anchor apple generic and identifier \"com.riangle.nimbra\" and certificate leaf[subject.OU] = \"{team}\""))
+        .arg(app))
+    .context("the update is not signed by Nimbra")?;
+    run(Command::new("/usr/sbin/spctl")
+        .args(["--assess", "--type", "execute"])
+        .arg(app))
+    .context("the update is not notarized")?;
     Ok(())
 }
 
@@ -370,7 +375,7 @@ pub fn install_on_quit(relaunch: bool) {
     let (Some(new), Some(app)) = (staged_app(), bundle()) else {
         return;
     };
-    if staged().is_none() {
+    if staged().is_none() || verify_signature(&new).is_err() {
         return;
     }
     let old = app.with_extension("app.old");
@@ -413,7 +418,7 @@ mod tests {
             version: version.into(),
             url: url.into(),
             sha256: sha.into(),
-            notes: "https://github.com/nimbra-mail/desktop/releases/tag/v0.1.1".into(),
+            notes: "https://github.com/kolengri/nimbra-desktop/releases/tag/v0.1.1".into(),
         }
     }
 
@@ -448,7 +453,7 @@ mod tests {
         assert!(!first_run_after_update("", "0.1.4", false));
         assert_eq!(
             release_notes("0.1.3"),
-            "https://nimbra.me/release-notes#v0.1.3"
+            "https://github.com/kolengri/nimbra-desktop/releases/tag/v0.1.3"
         );
     }
 
@@ -466,9 +471,9 @@ mod tests {
     fn only_nimbras_own_releases_are_fetched() {
         let good = format!("{DOWNLOADS}v0.1.1/Nimbra-0.1.1.dmg");
         assert!(checked(manifest("0.1.1", &good, SHA)).is_ok());
-        let legacy = format!("{LEGACY_DOWNLOADS}v0.1.1/Nimbra-0.1.1.dmg");
-        assert!(checked(manifest("0.1.1", &legacy, SHA)).is_ok());
+
         for url in [
+            "https://github.com/nimbra-mail/desktop/releases/download/v0.1.1/Nimbra-0.1.1.dmg",
             "https://example.com/Nimbra.dmg",
             "http://github.com/nimbra-mail/desktop/releases/download/v0.1.1/Nimbra.dmg",
             "http://github.com/luangjokaj/nimbra/releases/download/v0.1.1/Nimbra.dmg",

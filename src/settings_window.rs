@@ -1114,12 +1114,27 @@ impl SettingsWindow {
             t,
             "auto-update",
             "Update automatically",
-            "Checks nimbra.me for a new version every few hours, downloads it in the background, and asks you to restart. The check sends nothing but the request.",
+            "Downloads a verified update from the fork’s GitHub releases and offers to restart.",
             updating,
             cx,
             |n| n.settings.auto_update = !n.settings.auto_update,
         );
-        let mut rows = vec![login_row, every_row, update_row];
+        let mut rows = vec![login_row, every_row];
+        #[cfg(any(target_os = "macos", windows))]
+        rows.push(row(
+            t,
+            "Account and calendars",
+            "Connect devices and manage your calendars.",
+            button(t, ButtonKind::Secondary, "Open", None)
+                .id("open-device-workspace")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let owner = this.owner.clone();
+                    cx.defer(move |cx| super::device_window::open(owner, cx));
+                })),
+        ));
+        if !cfg!(windows) {
+            rows.push(update_row);
+        }
         if bundled() {
             rows.insert(0, self.mail_app_row(t, cx));
         }

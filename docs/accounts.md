@@ -8,7 +8,9 @@ Nimbra works with Gmail and Google Workspace, Outlook.com and Microsoft 365, and
 
 ## Gmail
 
-The builds on the Releases page sign in to Google and Microsoft as they are. The steps below are for building Nimbra yourself.
+In a workspace-enabled build, **Add account** opens the provider’s consent page through your Nimbra profile. The steps below configure direct Google sign-in for a local build.
+
+An upgrade continues using its direct Google or Microsoft grant when the build has the original desktop registration. If it is missing, select the existing mailbox, click **Reconnect**, sign in to your Nimbra profile and choose that same provider address. Nimbra reopens the existing account ID and encrypted mail store, including its drafts. In a local-only build, install the native registration described below and restart Nimbra.
 
 1. In Google Cloud Console, create a project, enable the Gmail API, and create an OAuth client of type "Desktop app". Keep the consent screen in Testing mode and add yourself as a test user.
 2. Put the client in `~/.config/nimbra/oauth.env` (mode 600), never in the repo:
@@ -45,6 +47,8 @@ Outlook.com, Hotmail and Microsoft 365 sign in with Microsoft in the browser (**
 The row says how many contacts are kept, or what is wrong in a full sentence: if macOS was told no, **Open System Settings** goes to Privacy & Security › Contacts to allow it; if they could not be read, **Try Again** reads them again. What Nimbra keeps from your contacts is encrypted like your mail, and deleted when you turn the switch off, when you take the permission away in System Settings, when you choose **Clear mail kept on this Mac** in Privacy & Security, and when you sign out of your last account (the last two also turn the switch off).
 
 ## Several accounts
+
+For a cloud-linked mailbox, **Remove** and mailbox **Sign out** apply to this device. Signing back in to the same Nimbra profile keeps the removed link hidden here. **Account and calendars › Unlink** asks for confirmation and removes the cloud link on every device. Linking the mailbox again after unlink creates a new link that devices can restore.
 
 Switch from the Accounts list in the sidebar. Each account has its own sign-in in the keychain and its own encrypted store and key; Sign out removes only that account. With several accounts, **Settings › Composing › Send new messages from** picks the account a new message is written from on All inboxes and from links in other apps (the first account until you pick one); its profile is at the bottom of the sidebar. In a single account, a new message is from that account's own address. Drag an account by its handle in Settings › Accounts to change the order the sidebar and From list them in.
 

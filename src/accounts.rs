@@ -8,13 +8,257 @@ use crate::imap_mail::Credential;
 // How an account with its own servers signs in, from the keychain: the engine's.
 use nimbra_core::accounts::stored_credential;
 
-/// Shown for a Microsoft account when Microsoft's sign-in is not set up on this Mac.
-const NO_MICROSOFT: &str = "This account signs in with Microsoft, which is not set up on this Mac (NIMBRA_MICROSOFT_CLIENT_ID).";
+fn choices_path() -> anyhow::Result<std::path::PathBuf> {
+    crate::system::data_file("broker-mailbox-choices")
+        .ok_or_else(|| anyhow::anyhow!("The device mailbox preferences folder is unavailable."))
+}
+
+pub(super) async fn sync_broker(
+    owner: &Entity<Nimbra>,
+    cx: &mut gpui::AsyncApp,
+    user: Option<String>,
+    bearer: Option<String>,
+) -> Result<usize, String> {
+    let closed = |_| "The mail window is closed.".to_owned();
+    if std::env::var_os("NIMBRA_DEMO").is_some() || std::env::var_os("NIMBRA_SCREEN").is_some() {
+        return Ok(0);
+    }
+    let (session, epoch) = owner
+        .update(cx, |n, cx| {
+            n.broker_epoch = n.broker_epoch.wrapping_add(1);
+            if user.as_deref() != n.broker_user.as_deref() || bearer.is_none() {
+                if n.broker_user.is_some() {
+                    n.reconnect_direct = None;
+                }
+                n.apply_broker_mailboxes(None, None, Vec::new(), cx)?;
+                n.broker_user = None;
+            }
+            anyhow::Ok((n.broker_session.clone(), n.broker_epoch))
+        })
+        .map_err(closed)?
+        .map_err(|error| error.to_string())?;
+    let (Some(user), Some(bearer)) = (user, bearer) else {
+        return Ok(0);
+    };
+    let session = match session {
+        Some(session) => session,
+        None => mail_oauth::BrokerSession::new(
+            option_env!("NIMBRA_SUPABASE_URL").unwrap_or_default(),
+            option_env!("NIMBRA_SUPABASE_PUBLISHABLE_KEY").unwrap_or_default(),
+        )
+        .map_err(|error| error.to_string())?,
+    };
+    session
+        .set_session(Some(bearer))
+        .map_err(|error| error.to_string())?;
+    let request = session.clone();
+    let expected = user.clone();
+    let mailboxes = cx
+        .background_executor()
+        .spawn(async move { request.list_for_user(&expected) })
+        .await
+        .map_err(|error| error.to_string())?;
+    owner
+        .update(cx, |n, cx| {
+            anyhow::ensure!(n.broker_epoch == epoch, "The Nimbra session changed.");
+            n.apply_broker_mailboxes(Some(&user), Some(session), mailboxes, cx)?;
+            n.broker_user = Some(user);
+            anyhow::Ok(n.broker_accounts.len())
+        })
+        .map_err(closed)?
+        .map_err(|error| error.to_string())
+}
 
 impl Nimbra {
+    /// Reconcile the current Nimbra profile's OAuth mailboxes. The caller lists them with
+    /// this session off the GUI thread. Pass no session and an empty list on logout.
+    pub(super) fn apply_broker_mailboxes(
+        &mut self,
+        user: Option<&str>,
+        session: Option<mail_oauth::BrokerSession>,
+        mailboxes: Vec<mail_oauth::Mailbox>,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        use nimbra_core::broker;
+
+        let same_session = self
+            .broker_session
+            .as_ref()
+            .zip(session.as_ref())
+            .is_some_and(|(old, new)| old.same_session(new));
+        let mut next = HashMap::new();
+        let mut restored = Vec::new();
+        let mut grants = HashMap::new();
+        let mut reconnected = false;
+        for mailbox in &mailboxes {
+            let (Some(user), Some(session)) = (user, session.as_ref()) else {
+                anyhow::bail!("A signed-in Nimbra session is required.");
+            };
+            let root = choices_path()?;
+            let link = broker_local::Link::new(
+                &root,
+                option_env!("NIMBRA_SUPABASE_URL").unwrap_or_default(),
+                user,
+                &mailbox.id,
+            );
+            let Some((account, kind)) = link.attachment(
+                mailbox,
+                &self.settings.accounts,
+                match mailbox.provider.as_str() {
+                    "google" => self.config.is_some(),
+                    "microsoft" => self.microsoft.is_some(),
+                    _ => false,
+                },
+                self.reconnect_direct.as_deref(),
+            )?
+            else {
+                continue;
+            };
+            anyhow::ensure!(
+                grants
+                    .insert(account.id.clone(), mailbox.id.clone())
+                    .is_none(),
+                "Duplicate linked mailbox id."
+            );
+            if kind == broker_local::Connection::Direct {
+                continue;
+            }
+            reconnected |= self.reconnect_direct.as_ref() == Some(&account.id);
+            let client = session.connection(mailbox, &account.id)?;
+            let client = if same_session && self.broker_grants.get(&account.id) == Some(&mailbox.id)
+            {
+                self.broker_accounts
+                    .get(&account.id)
+                    .cloned()
+                    .unwrap_or(client)
+            } else {
+                client
+            };
+            next.insert(account.id.clone(), client);
+            if kind == broker_local::Connection::Restored {
+                restored.push(account);
+            }
+        }
+
+        if !same_session && let Some(old) = &self.broker_session {
+            old.set_session(None)?;
+        }
+        let removed: Vec<_> = self
+            .broker_accounts
+            .keys()
+            .filter(|id| !next.contains_key(*id))
+            .cloned()
+            .collect();
+        let was_linked = self.broker_accounts.contains_key(&self.account_id);
+        let first = next
+            .get_key_value(&self.account_id)
+            .map(|(id, _)| id.clone())
+            .or_else(|| restored.first().map(|account| account.id.clone()));
+        if reconnected {
+            self.reconnect_direct = None;
+        }
+        self.broker_grants = grants;
+        self.broker_accounts = next;
+        self.broker_session = session;
+        self.settings
+            .accounts
+            .retain(|account| !broker::is_linked(account));
+        self.settings.accounts.extend(restored);
+
+        if was_linked && !self.broker_accounts.contains_key(&self.account_id) {
+            let next = self
+                .settings
+                .accounts
+                .first()
+                .map(|a| a.id.clone())
+                .unwrap_or_default();
+            self.reset_account(next, cx);
+            if !self.settings.accounts.is_empty() {
+                self.connect(false, cx);
+            } else {
+                self.status = Status::SignedOut;
+            }
+        } else if was_linked && !same_session {
+            self.connection = self.broker_accounts.get(&self.account_id).cloned();
+            self.fetch_inbox(cx);
+        } else if self.connection.is_none()
+            && let Some(first) = first
+        {
+            if self.is_demo() {
+                self.pictures.use_kept_lookup(&self.settings.avatar_order());
+            }
+            if self.account_id == first {
+                self.connect(false, cx);
+            } else {
+                self.switch_account(first, cx);
+            }
+        }
+        for id in &removed {
+            self.forget_db(id);
+            self.others.remove(id);
+            self.other_stores.remove(id);
+            self.snoozed_away.remove(id);
+            self.away_waiting.remove(id);
+            self.account_unread.remove(id);
+            self.account_labels.remove(id);
+            self.account_counts.remove(id);
+            self.inboxes_saved_empty.remove(id);
+            self.tally.forget(id);
+            self.snoozed_elsewhere
+                .retain(|entry| entry.mail.account.as_deref() != Some(id));
+        }
+        if !removed.is_empty() {
+            self.cache.retain(|view, _| !view.is_every());
+            if self.mailbox.is_every() {
+                self.mails.clear();
+                self.select_mailbox(View::Inbox, cx);
+            }
+        }
+        for window in &self.message_windows {
+            if window
+                .read(cx)
+                .is_ok_and(|view| removed.iter().any(|id| id == view.account()))
+            {
+                let _ = window.update(cx, |_, window, _| window.remove_window());
+            }
+        }
+        if !same_session {
+            for id in self.broker_accounts.keys() {
+                self.others.remove(id);
+            }
+        }
+        self.connect_others(cx);
+        self.save_settings(cx);
+        cx.notify();
+        Ok(())
+    }
+
     /// Opens Google's consent page in the browser and waits for it in the background. For
     /// an account with its own servers, asks for its password again instead.
     pub(super) fn sign_in(&mut self, cx: &mut Context<Self>) {
+        if self.broker_accounts.contains_key(&self.account_id) {
+            self.notice = Some("Reconnect this mailbox from Account and calendars.".into());
+            cx.notify();
+            return;
+        }
+        let microsoft = self.is_microsoft(&self.account_id);
+        if (microsoft && self.microsoft.is_none()) || (!self.own_servers() && self.config.is_none())
+        {
+            #[cfg(any(target_os = "macos", windows))]
+            if add_account::workspace_providers() && self.email_of(&self.account_id).is_some() {
+                self.reconnect_direct = Some(self.account_id.clone());
+                let provider = if microsoft {
+                    super::device_window::Provider::Microsoft
+                } else {
+                    super::device_window::Provider::Google
+                };
+                let owner = cx.entity();
+                cx.defer(move |cx| super::device_window::open_provider(owner, provider, cx));
+            }
+            self.status = Status::SignedOut;
+            cx.notify();
+            return;
+        }
         if self.is_microsoft(&self.account_id) {
             self.sign_in_to_microsoft_again(cx);
             return;
@@ -66,7 +310,7 @@ impl Nimbra {
     /// comes back.
     fn sign_in_to_microsoft_again(&mut self, cx: &mut Context<Self>) {
         let Some(config) = self.microsoft.clone() else {
-            self.status = Status::Failed(NO_MICROSOFT.into());
+            self.status = Status::SignedOut;
             cx.notify();
             return;
         };
@@ -208,7 +452,7 @@ impl Nimbra {
     /// Shows another of the accounts signed in on this Mac.
     pub(super) fn switch_account(&mut self, id: String, cx: &mut Context<Self>) {
         self.leave_sidebar(cx);
-        let reachable = self.config.is_some() || self.servers_of(&id).is_some();
+        let reachable = self.config.is_some() || self.settings.accounts.iter().any(|a| a.id == id);
         if !reachable || id == self.account_id || !mail::is_account_id(&id) {
             return;
         }
@@ -219,11 +463,18 @@ impl Nimbra {
     /// Connects the account shown with its saved sign-in. `sign_in` is for when there is
     /// none: whether to go on to Google, as the button that asked for it says.
     pub(super) fn connect(&mut self, sign_in: bool, cx: &mut Context<Self>) {
+        if let Some(client) = self.broker_accounts.get(&self.account_id) {
+            self.connection = Some(client.clone());
+            self.open_store(cx);
+            return;
+        }
         if self.servers_of(&self.account_id).is_some() {
             self.connect_imap(sign_in, cx);
             return;
         }
         let Some(config) = self.config.clone() else {
+            self.status = Status::SignedOut;
+            cx.notify();
             return;
         };
         let id = self.account_id.clone();
@@ -276,7 +527,7 @@ impl Nimbra {
         let id = self.account_id.clone();
         let generation = self.account_gen;
         let Ok(microsoft) = self.credential_setup(&id) else {
-            self.status = Status::Failed(NO_MICROSOFT.into());
+            self.status = Status::SignedOut;
             cx.notify();
             return;
         };
@@ -361,6 +612,16 @@ impl Nimbra {
     /// Opens a connection to every signed-in account that is not shown (their sign-ins are
     /// in the keychain). Accounts already connected are left as they are.
     pub(super) fn connect_others(&mut self, cx: &mut Context<Self>) {
+        let linked: Vec<_> = self
+            .broker_accounts
+            .iter()
+            .filter(|(id, _)| **id != self.account_id && !self.others.contains_key(*id))
+            .map(|(id, client)| (id.clone(), client.clone()))
+            .collect();
+        for (id, client) in linked {
+            self.others.insert(id.clone(), client);
+            self.open_other_store(id, cx);
+        }
         let config = self.config.clone();
         let missing: Vec<String> = self
             .settings
@@ -446,18 +707,19 @@ impl Nimbra {
     }
 
     /// Opens the store of a connected account that is not shown.
-    fn open_other_store(&self, account: String, cx: &mut Context<Self>) {
+    pub(super) fn open_other_store(&self, account: String, cx: &mut Context<Self>) {
         let Some(client) = self.others.get(&account).cloned() else {
             return;
         };
         let window = super::kept::window_of(&self.settings);
         cx.spawn(async move |this, cx| {
             let key = account.clone();
+            let opening_client = client.clone();
             let opened = cx
                 .background_executor()
                 .spawn(async move {
                     let store = Arc::new(crate::store::Store::open_quietly(&key)?);
-                    client.keep_rows_in(&store);
+                    opening_client.keep_rows_in(&store);
                     let waiting = store
                         .load::<Outbox>("outbox")
                         .is_some_and(|outbox| !outbox.changes.is_empty());
@@ -472,8 +734,12 @@ impl Nimbra {
                 return;
             };
             this.update(cx, |this, cx| {
-                // Not if it was opened or signed out meanwhile.
-                if account != this.account_id && this.others.contains_key(&account) {
+                if account != this.account_id
+                    && this
+                        .others
+                        .get(&account)
+                        .is_some_and(|active| Arc::ptr_eq(active, &client))
+                {
                     if waiting {
                         this.away_waiting.insert(account.clone());
                     }
@@ -754,8 +1020,9 @@ impl Nimbra {
     /// in to an account that is already listed keeps the existing entry.
     pub(super) fn remember_account(&mut self, email: &str, cx: &mut Context<Self>) {
         let id = self.account_id.clone();
-        if let Some(other) =
-            nimbra_core::accounts::duplicate_of(&self.settings, email, &id).map(|a| a.id.clone())
+        if !self.settings.accounts.iter().any(|a| a.id == id)
+            && let Some(other) = nimbra_core::accounts::duplicate_of(&self.settings, email, &id)
+                .map(|a| a.id.clone())
         {
             // The same Google account twice: drop the new sign-in, show the existing one.
             let duplicate = id.clone();
@@ -1227,6 +1494,11 @@ impl Nimbra {
     /// Signs in again in the browser, this time also allowing permanent deletion, then
     /// deletes the threads that were waiting.
     pub(super) fn grant_full_access(&mut self, ids: Vec<(String, String)>, cx: &mut Context<Self>) {
+        if self.broker_accounts.contains_key(&self.account_id) {
+            self.notice = Some("Permanent deletion requires a direct Google sign-in.".into());
+            cx.notify();
+            return;
+        }
         let Some(config) = self.config.clone() else {
             return;
         };
@@ -1316,6 +1588,60 @@ impl Nimbra {
         cx.notify();
     }
 
+    fn record_mailbox_removal(&mut self, account: &str, cx: &mut Context<Self>) -> bool {
+        #[cfg(any(target_os = "macos", windows))]
+        if let Err(error) = super::device_profile::record_mailbox_removal(account) {
+            self.notice = Some(format!("Could not record mailbox removal: {error}").into());
+            cx.notify();
+            return false;
+        }
+        true
+    }
+
+    /// Persist the choice before deleting anything. Reconciliation checks the marker
+    /// after every list response, including one requested before the user clicked Remove.
+    fn suppress_removed_link(&mut self, account: &str, cx: &mut Context<Self>) -> bool {
+        if !self.record_mailbox_removal(account, cx) {
+            return false;
+        }
+        if self.reconnect_direct.as_deref() == Some(account) {
+            self.reconnect_direct = None;
+        }
+        let Some(remote) = self.broker_grants.get(account) else {
+            return true;
+        };
+        let result = (|| {
+            let root = choices_path()?;
+            let owner = self
+                .broker_user
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("The Nimbra profile changed."))?;
+            broker_local::Link::new(
+                &root,
+                option_env!("NIMBRA_SUPABASE_URL").unwrap_or_default(),
+                owner,
+                remote,
+            )
+            .suppress()
+        })();
+        if let Err(error) = result {
+            self.notice = Some(format!("Could not remove this mailbox: {error}").into());
+            cx.notify();
+            return false;
+        }
+        if let Some(session) = &self.broker_session {
+            session.suppress(remote);
+        }
+        self.broker_grants.remove(account);
+        self.broker_accounts.remove(account);
+        for window in &self.message_windows {
+            if window.read(cx).is_ok_and(|view| view.account() == account) {
+                let _ = window.update(cx, |_, window, _| window.remove_window());
+            }
+        }
+        true
+    }
+
     /// Settings › Accounts › Remove: takes an account off this Mac. Its sign-in (Google's, the
     /// password, or Microsoft's), the mail kept for it and its key are deleted; the mail on
     /// its server is not touched. The account shown signs out as before; any other goes
@@ -1332,6 +1658,8 @@ impl Nimbra {
             .find(|a| a.id == account)
             .map(|a| a.email.clone())
         else {
+            // A previous restore can still have this exact ID reserved.
+            self.record_mailbox_removal(&account, cx);
             return;
         };
         // As signing out: a message on its way waits to finish first.
@@ -1344,6 +1672,9 @@ impl Nimbra {
                     .into(),
             );
             cx.notify();
+            return;
+        }
+        if !self.suppress_removed_link(&account, cx) {
             return;
         }
         self.abandon_sends(&account);
@@ -1397,6 +1728,9 @@ impl Nimbra {
             cx.notify();
             return;
         }
+        if !self.suppress_removed_link(&account, cx) {
+            return;
+        }
         self.abandon_sends(&account);
         let gone = account.clone();
         std::thread::spawn(move || {
@@ -1420,6 +1754,7 @@ impl Nimbra {
                 Some("Signed out of that account. Its mail was removed from this Mac.".into());
             return;
         }
+        self.account_gen += 1;
         self.settings.active = String::new();
         self.account_id = String::new();
         self.save_settings(cx);

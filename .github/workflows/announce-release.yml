@@ -9,7 +9,7 @@ permissions: {}
 jobs:
   discord:
     name: Post to Discord
-    if: ${{ !github.event.release.prerelease }}
+    if: ${{ github.repository == 'nimbra-mail/desktop' && !github.event.release.prerelease }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

@@ -41,6 +41,14 @@ done
 [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "Usage: ./scripts/release <version like 0.2.0> [--alpha|--beta] [--dry-run] [--skip-ci]"
 TAG="v$VERSION"
 
+# 1. Checks.
+say "Checking"
+[ "$(git rev-parse --abbrev-ref HEAD)" = main ] || fail "Release from main."
+DIRTY="$(git status --porcelain | grep -v ' CHANGELOG.md$' || true)"
+[ -z "$DIRTY" ] || fail "Commit or stash your changes first (only CHANGELOG.md may differ):
+$DIRTY"
+# Reject ignored developer overrides before fetch, changelog edits or signing setup.
+mail-oauth/prepare-core.sh package
 # Release settings (the usage-count key, the notary profile), kept outside the repo.
 BUILD_ENV="${HOME}/.config/nimbra/build.env"
 if [ -f "$BUILD_ENV" ]; then
@@ -49,14 +57,12 @@ if [ -f "$BUILD_ENV" ]; then
   . "$BUILD_ENV"
   set +a
 fi
+export GH_REPO=kolengri/nimbra-desktop
 export NIMBRA_NOTARY_PROFILE="${NIMBRA_NOTARY_PROFILE:-nimbra}"
 
-# 1. Checks.
-say "Checking"
-[ "$(git rev-parse --abbrev-ref HEAD)" = main ] || fail "Release from main."
-DIRTY="$(git status --porcelain | grep -v ' CHANGELOG.md$' || true)"
-[ -z "$DIRTY" ] || fail "Commit or stash your changes first (only CHANGELOG.md may differ):
-$DIRTY"
+scripts/gpui-patch.sh sync
+node scripts/release-engine.mjs metadata >/dev/null
+
 git fetch --quiet origin main --tags
 [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ] || fail "main differs from origin/main: pull or push first."
 git rev-parse -q --verify "refs/tags/$TAG" >/dev/null && fail "$TAG already exists."
@@ -72,7 +78,7 @@ sys.exit(0 if ok else 1)
 PY
 
 gh auth status >/dev/null 2>&1 || fail "Sign in to GitHub first: gh auth login"
-[ -n "${NIMBRA_POSTHOG_KEY:-}" ] || fail "NIMBRA_POSTHOG_KEY is not set in $BUILD_ENV (see docs/releasing.md)."
+[[ "${NIMBRA_UPDATE_TEAM:-}" =~ ^[A-Z0-9]{10}$ ]] || fail "Set NIMBRA_UPDATE_TEAM to your Apple Developer team ID."
 xcrun notarytool history --keychain-profile "$NIMBRA_NOTARY_PROFILE" >/dev/null 2>&1 \
   || fail "The notary profile \"$NIMBRA_NOTARY_PROFILE\" doesn't work (see docs/releasing.md)."
 
@@ -152,18 +158,13 @@ restore_version() {
   fi
 }
 trap restore_version EXIT
-python3 - "$VERSION" <<'PY'
-import re, sys
-text = open("Cargo.toml").read()
-open("Cargo.toml", "w").write(re.sub(r'(?m)^version = "[^"]*"', f'version = "{sys.argv[1]}"', text, count=1))
-PY
-cargo metadata --offline --format-version 1 >/dev/null
+python3 scripts/release-version.py set "$VERSION"
 
 # 4. The app.
 say "Building, signing and notarizing Nimbra.app"
 NIMBRA_RELEASE=1 ./scripts/bundle-macos.sh
 APP=target/bundle/Nimbra.app
-grep -qa "$NIMBRA_POSTHOG_KEY" "$APP/Contents/MacOS/nimbra" || fail "The usage-count key isn't in the build."
+codesign --verify --deep --strict -R="anchor apple generic and identifier \"com.riangle.nimbra\" and certificate leaf[subject.OU] = \"$NIMBRA_UPDATE_TEAM\"" "$APP" || fail "The signing team does not match the update channel."
 ./scripts/notarize-macos.sh "$APP"
 
 # 5. The disk image.
@@ -176,16 +177,12 @@ spctl --assess --type execute "$APP"
 spctl --assess --type open --context context:primary-signature "$DMG"
 cp "$DMG" dist/Nimbra.dmg
 (cd dist && shasum -a 256 "Nimbra-$VERSION.dmg" Nimbra.dmg > SHA256SUMS.txt)
-# The update manifest the app reads through nimbra.me/releases/latest.json (the website
-# serves the newest release's copy). The app still checks the download's signature.
+# The stable update feed serves this manifest from the latest GitHub release.
 SHA="$(shasum -a 256 "$DMG" | cut -d' ' -f1)"
 python3 - "$VERSION" "$TAG" "$SHA" > dist/latest.json <<'PY'
 import json, sys
 version, tag, sha = sys.argv[1:4]
-# The repo's own address. 0.1.5 and newer download from it; 0.1.4 and older only from the
-# old one (luangjokaj/nimbra), so 0.1.5's manifest kept that address for them to reach
-# 0.1.5, the last release they can update to by themselves.
-base = "https://github.com/nimbra-mail/desktop/releases"
+base = "https://github.com/kolengri/nimbra-desktop/releases"
 print(json.dumps({
     "version": version,
     "url": f"{base}/download/{tag}/Nimbra-{version}.dmg",
@@ -202,6 +199,7 @@ fi
 
 # 6. Commit, tag, push.
 say "Committing and tagging $TAG"
+python3 scripts/release-version.py check "$VERSION"
 RESTORE=0
 git add Cargo.toml Cargo.lock CHANGELOG.md
 # Nothing to commit when the version and its changelog were already in main (a first

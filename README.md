@@ -9,8 +9,8 @@
   <p><strong>Blazing fast mail. No bloat.</strong></p>
 
   <p>
-    A native email client for macOS, written in Rust and drawn on the GPU with <a href="https://www.gpui.rs">GPUI</a>.<br />
-    Every action is one key, your mail stays on your Mac, and there is nothing in it you didn’t ask for.
+    A native desktop email client written in Rust and drawn on the GPU with <a href="https://www.gpui.rs">GPUI</a>.<br />
+    This fork adds an Android client and an optional shared account for mail settings and calendars.
   </p>
 
   <p>
@@ -61,20 +61,24 @@
 
 ## Install
 
-Download the signed build from [Releases](https://github.com/nimbra-mail/desktop/releases), open the disk image and drag Nimbra to Applications. It updates itself, and [CHANGELOG.md](CHANGELOG.md) has what's new. Nimbra is in alpha: expect rough edges.
+The fork's signed macOS builds are distributed through its [releases](https://github.com/kolengri/nimbra-desktop/releases) when published. Open the disk image and drag Nimbra to Applications.
 
 Sign in with Google or Microsoft, or add any IMAP account with its password; [Connecting your mail](docs/accounts.md) has the details.
 
 To build it yourself, with a Rust toolchain and Xcode 26:
 
 ```sh
-git clone https://github.com/nimbra-mail/desktop
-cd desktop
+git clone https://github.com/kolengri/nimbra-desktop
+cd nimbra-desktop
+npm ci --prefix portal
 scripts/gpui-patch.sh sync   # once: Nimbra's patched GPUI, see docs/development.md
+mail-oauth/prepare-core.sh desktop
 cargo run                    # opens on sample mail; no account or network needed
 ```
 
 [Developing Nimbra](docs/development.md) has the rest: the Mac app bundle, signing, and running against your own copy of the mail engine.
+
+Build the fork for [Windows](docs/windows.md) or [Android](android/README.md). Configure [the shared account and calendars](docs/workspace.md) to use the same profile on Android, Windows and macOS. Desktop users can connect an assistant through the [local MCP server](docs/mcp.md).
 
 ## Keys
 
@@ -95,9 +99,9 @@ The full list is in [docs/keys.md](docs/keys.md). Every key can be changed in **
 
 ## Privacy
 
-- **Your mail stays on your Mac.** Nimbra talks straight to your mail servers. There is no Nimbra server in between.
-- **Encrypted at rest.** Everything Nimbra keeps is encrypted, with a key that lives only in the Keychain.
-- **Secrets in the Keychain.** Sign-ins and passwords are never written anywhere else.
+- **Local mail accounts.** The client connects directly to the configured provider and caches mail on the device.
+- **Encrypted mail cache.** The local mail database is encrypted. Its key is protected by the platform credential store.
+- **Secrets in the Keychain.** Device credentials use the platform secure store. Enrolled accounts also have credentials protected by the sync service.
 - **Apple Contacts stays local.** Off by default. When on, contacts are read on your Mac and never sent anywhere.
 - **Locked-down email.** No scripts, no navigation, nothing remote but images; and in the reader, images only when you ask.
 - **TLS everywhere,** with certificates always checked.

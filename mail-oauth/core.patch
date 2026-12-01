@@ -1,0 +1,651 @@
+diff --git a/crates/nimbra-core/src/broker.rs b/crates/nimbra-core/src/broker.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..31c50702a299f866941d2c28e07cb91d520b9ee7
+--- /dev/null
++++ b/crates/nimbra-core/src/broker.rs
+@@ -0,0 +1,90 @@
++//! In-memory access to a mailbox whose long-lived OAuth grant is held by a broker.
++
++use std::sync::Arc;
++use std::time::Duration;
++
++use crate::{contacts, gmail, imap_mail, mail, microsoft, settings::AccountRef};
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++pub enum Audience {
++    Mail,
++    Profile,
++}
++
++/// Implementations check that the Nimbra session is still active before each use, even
++/// when the provider token is cached. An invalidated token must not be handed out again.
++pub trait AccessSource: Send + Sync {
++    fn access(&self, audience: Audience, timeout: Duration) -> anyhow::Result<String>;
++    fn invalidate(&self, token: &str);
++}
++
++pub const GOOGLE: &str = "broker-google";
++pub const MICROSOFT: &str = "broker-microsoft";
++
++/// The engine's 16-character local id for a globally unique broker mailbox.
++pub fn local_id(id: &str) -> anyhow::Result<String> {
++    let mut hex = String::new();
++    anyhow::ensure!(id.len() == 36, "Invalid linked mailbox id.");
++    for (index, ch) in id.bytes().enumerate() {
++        if matches!(index, 8 | 13 | 18 | 23) {
++            anyhow::ensure!(ch == b'-', "Invalid linked mailbox id.");
++        } else {
++            anyhow::ensure!(
++                ch.is_ascii_digit() || (b'a'..=b'f').contains(&ch),
++                "Invalid linked mailbox id."
++            );
++            hex.push(char::from(ch));
++        }
++    }
++    hex.truncate(16);
++    Ok(hex)
++}
++
++pub fn account(id: String, email: String, provider: &str) -> anyhow::Result<AccountRef> {
++    anyhow::ensure!(
++        !id.is_empty() && mail::is_account_id(&id) && mail::is_address(&email),
++        "Invalid linked mailbox."
++    );
++    let (oauth, servers) = match provider {
++        "google" => (GOOGLE, None),
++        "microsoft" => (MICROSOFT, Some(microsoft::servers(&email))),
++        _ => anyhow::bail!("Unsupported linked mailbox provider."),
++    };
++    Ok(AccountRef {
++        id,
++        email,
++        servers,
++        oauth: Some(oauth.into()),
++    })
++}
++
++pub fn is_linked(account: &AccountRef) -> bool {
++    matches!(account.oauth.as_deref(), Some(GOOGLE | MICROSOFT))
++}
++
++pub fn connection(
++    account: &AccountRef,
++    source: Arc<dyn AccessSource>,
++) -> Option<Arc<mail::Client>> {
++    // Derive Exchange hosts from the provider. A changed settings file or an IPC caller
++    // must never be able to route a provider token to a user-supplied server.
++    Some(match account.oauth.as_deref()? {
++        GOOGLE => contacts::wrap(
++            gmail::Client::brokered(account.id.clone(), source),
++            &account.email,
++        ),
++        MICROSOFT => contacts::wrap(
++            imap_mail::Client::new(
++                account.id.clone(),
++                account.email.clone(),
++                microsoft::servers(&account.email),
++                imap_mail::Credential::Microsoft(Arc::new(microsoft::Tokens::brokered(
++                    account.id.clone(),
++                    source,
++                ))),
++            ),
++            &account.email,
++        ),
++        _ => return None,
++    })
++}
+diff --git a/crates/nimbra-core/src/gmail.rs b/crates/nimbra-core/src/gmail.rs
+index 4e18b2f4c79b4f8df406ee9a1bcc8dd63b82bb24..e0ef1628bf407bf7d1563310766b166432eadc64 100644
+--- a/crates/nimbra-core/src/gmail.rs
++++ b/crates/nimbra-core/src/gmail.rs
+@@ -540,7 +540,8 @@ fn find_draft(
+ // ------------------------------------------------------------------ client
+ 
+ pub struct Client {
+-    config: Config,
++    config: Option<Config>,
++    broker: Option<Arc<dyn crate::broker::AccessSource>>,
+     /// The long-lived sign-in. Held while renewing; replaced when another process saved a
+     /// newer one (`oauth::renew`).
+     refresh_token: Mutex<String>,
+@@ -567,10 +568,24 @@ pub struct Client {
+ 
+ impl Client {
+     pub fn new(config: Config, refresh_token: String, account: String) -> Self {
++        Self::with_credentials(Some(config), refresh_token, account, None)
++    }
++
++    pub(crate) fn brokered(account: String, source: Arc<dyn crate::broker::AccessSource>) -> Self {
++        Self::with_credentials(None, String::new(), account, Some(source))
++    }
++
++    fn with_credentials(
++        config: Option<Config>,
++        refresh_token: String,
++        account: String,
++        broker: Option<Arc<dyn crate::broker::AccessSource>>,
++    ) -> Self {
+         let quota = crate::quota::of(&account);
+         Self {
+             quota,
+             config,
++            broker,
+             refresh_token: Mutex::new(refresh_token),
+             access: Mutex::new(None),
+             granted: Mutex::new(None),
+@@ -654,6 +669,10 @@ impl Client {
+     /// when Google has ended the sign-in: its refresh token is forgotten then, unless another
+     /// process saved a newer one meanwhile, which is used instead (`oauth::renew`).
+     fn access_token(&self) -> Result<String> {
++        if let Some(source) = &self.broker {
++            return source.access(crate::broker::Audience::Mail, self.timeout(HTTP_TIMEOUT)?);
++        }
++        let config = self.config.as_ref().expect("direct Gmail credentials");
+         if let Some(token) = self.cached_access() {
+             return Ok(token);
+         }
+@@ -668,7 +687,7 @@ impl Client {
+             || forget_refresh_token(&self.account),
+             |token| {
+                 let mut form = vec![("grant_type", "refresh_token"), ("refresh_token", token)];
+-                form.extend(self.config.fields());
++                form.extend(config.fields());
+                 // Counted before each try: a second one gets only what the first left.
+                 token_request(&form, self.timeout(HTTP_TIMEOUT)?)
+             },
+@@ -691,6 +710,9 @@ impl Client {
+     /// when it was made without it (before the app asked for push). Blocking (network when
+     /// the token is renewed).
+     pub(crate) fn check_push(&self) -> Result<()> {
++        if self.broker.is_some() {
++            return Err(crate::push::NeedsSignIn.into());
++        }
+         self.access_token()?;
+         let granted = self.granted.lock().unwrap().clone();
+         let has_email = granted.is_some_and(|scope| has_email_scope(&scope));
+@@ -716,7 +738,12 @@ impl Client {
+             ("refresh_token", refresh.as_str()),
+             ("scope", EMAIL_SCOPE),
+         ];
+-        form.extend(self.config.fields());
++        form.extend(
++            self.config
++                .as_ref()
++                .expect("direct Gmail credentials")
++                .fields(),
++        );
+         match token_request(&form, self.timeout(HTTP_TIMEOUT)?) {
+             Ok(reply) if reply.scope.as_deref().is_some_and(has_email_scope) => {
+                 Ok(reply.access_token)
+@@ -781,6 +808,10 @@ impl Client {
+ 
+     /// Drops `refused`, unless another thread has put a newer token in its place.
+     fn forget_access(&self, refused: &str) {
++        if let Some(source) = &self.broker {
++            source.invalidate(refused);
++            return;
++        }
+         let mut access = self.access.lock().unwrap();
+         if access.as_ref().is_some_and(|(token, _)| token == refused) {
+             *access = None;
+diff --git a/crates/nimbra-core/src/lib.rs b/crates/nimbra-core/src/lib.rs
+index dc43d2cd2138dc6402b3688716f78b73445ca839..2204f4b039cb35ecf8c35a288e2e989254186ac7 100644
+--- a/crates/nimbra-core/src/lib.rs
++++ b/crates/nimbra-core/src/lib.rs
+@@ -41,6 +41,7 @@ pub mod accounts;
+ pub mod avatars;
+ pub mod bimi;
+ pub mod blocking;
++pub mod broker;
+ pub mod composing;
+ pub mod contacts;
+ pub mod discover;
+diff --git a/crates/nimbra-core/src/microsoft.rs b/crates/nimbra-core/src/microsoft.rs
+index 71a96beb3431b24c8bd6d84b3f0447f353f697be..3220097c64e4ffdf24fd479b7f4ee5f5b2297be4 100644
+--- a/crates/nimbra-core/src/microsoft.rs
++++ b/crates/nimbra-core/src/microsoft.rs
+@@ -23,7 +23,7 @@
+ 
+ use std::io::{BufRead, BufReader};
+ use std::net::{TcpListener, TcpStream};
+-use std::sync::Mutex;
++use std::sync::{Arc, Mutex};
+ use std::time::{Duration, Instant, SystemTime};
+ 
+ use anyhow::{Context as _, Result, anyhow, bail};
+@@ -327,7 +327,8 @@ fn unexpired(slot: &Mutex<Option<(String, SystemTime)>>) -> Option<String> {
+ /// A Microsoft sign-in: hands out an access token for IMAP and SMTP, renewing it a minute
+ /// before it runs out. Shared by the account's connections (its IDLE thread too).
+ pub struct Tokens {
+-    config: Config,
++    config: Option<Config>,
++    broker: Option<Arc<dyn crate::broker::AccessSource>>,
+     /// Which account's keychain entry holds the refresh token. Empty while the sign-in is
+     /// not yet any account's (nothing is saved then).
+     account: String,
+@@ -347,8 +348,22 @@ pub struct Tokens {
+ 
+ impl Tokens {
+     pub fn new(config: Config, refresh_token: String, account: String) -> Self {
++        Self::with_credentials(Some(config), refresh_token, account, None)
++    }
++
++    pub(crate) fn brokered(account: String, source: Arc<dyn crate::broker::AccessSource>) -> Self {
++        Self::with_credentials(None, String::new(), account, Some(source))
++    }
++
++    fn with_credentials(
++        config: Option<Config>,
++        refresh_token: String,
++        account: String,
++        broker: Option<Arc<dyn crate::broker::AccessSource>>,
++    ) -> Self {
+         Tokens {
+             config,
++            broker,
+             account,
+             refresh: Mutex::new(refresh_token),
+             access: Mutex::new(None),
+@@ -397,7 +412,14 @@ impl Tokens {
+             |token| {
+                 token_request_with(
+                     &[
+-                        ("client_id", &self.config.client_id),
++                        (
++                            "client_id",
++                            &self
++                                .config
++                                .as_ref()
++                                .expect("direct Microsoft credentials")
++                                .client_id,
++                        ),
+                         ("grant_type", "refresh_token"),
+                         ("refresh_token", token),
+                         ("scope", scope),
+@@ -446,6 +468,12 @@ impl Tokens {
+     /// when Microsoft has ended the sign-in; its refresh token is forgotten then, unless
+     /// another process saved a newer one meanwhile, which is used instead.
+     pub fn access_token(&self) -> Result<String> {
++        if let Some(source) = &self.broker {
++            return source.access(
++                crate::broker::Audience::Mail,
++                crate::http::within(self.deadline, HTTP_TIMEOUT)?,
++            );
++        }
+         if let Some(token) = self.cached() {
+             return Ok(token);
+         }
+@@ -474,6 +502,12 @@ impl Tokens {
+     /// Nimbra asked for it); the sign-in itself stays, and so does the mail. Blocking
+     /// (network when it is renewed).
+     pub fn graph_token(&self) -> Result<String> {
++        if let Some(source) = &self.broker {
++            return source.access(
++                crate::broker::Audience::Profile,
++                crate::http::within(self.deadline, HTTP_TIMEOUT)?,
++            );
++        }
+         self.graph_token_for(&self.graph, GRAPH_SCOPE)
+     }
+ 
+@@ -482,6 +516,9 @@ impl Tokens {
+     /// allow it (made before the app asked for push); the sign-in and the mail stay.
+     /// Blocking (network when it is renewed).
+     pub fn mail_token(&self) -> Result<String> {
++        if self.broker.is_some() {
++            return Err(NeedsConsent.into());
++        }
+         self.graph_token_for(&self.mail, MAIL_SCOPE)
+     }
+ 
+@@ -516,6 +553,10 @@ impl Tokens {
+     /// Drops an access token a server refused, unless another thread has put a newer one in
+     /// its place, so the next one asked for is new.
+     pub fn forget_access(&self, refused: &str) {
++        if let Some(source) = &self.broker {
++            source.invalidate(refused);
++            return;
++        }
+         for slot in [&self.access, &self.graph, &self.mail] {
+             let mut access = slot.lock().unwrap();
+             if access.as_ref().is_some_and(|(token, _)| token == refused) {
+@@ -526,10 +567,14 @@ impl Tokens {
+ 
+     /// The same sign-in as `account`'s: its refresh token saved in the keychain for it.
+     pub fn saved_as(&self, account: &str) -> Result<Tokens> {
++        if let Some(source) = &self.broker {
++            return Ok(Self::brokered(account.to_string(), source.clone()));
++        }
+         let refresh = self.refresh.lock().unwrap().clone();
+         store_refresh_token(account, &refresh)?;
+         Ok(Tokens {
+             config: self.config.clone(),
++            broker: None,
+             account: account.to_string(),
+             refresh: Mutex::new(refresh),
+             access: Mutex::new(self.access.lock().unwrap().clone()),
+diff --git a/crates/nimbra-ffi/src/broker.rs b/crates/nimbra-ffi/src/broker.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ea1ac539c7d1b21aa0dc79efcea724d2669c3aef
+--- /dev/null
++++ b/crates/nimbra-ffi/src/broker.rs
+@@ -0,0 +1,113 @@
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::{Arc, Mutex};
++use std::time::Duration;
++
++use nimbra_core::{broker, mail};
++
++#[derive(uniffi::Record)]
++pub struct BrokerMailbox {
++    pub id: String,
++    pub provider: String,
++    pub email: String,
++}
++
++#[derive(Debug, uniffi::Error)]
++pub enum BrokerAccessError {
++    SignedOut,
++    Unavailable,
++}
++
++impl std::fmt::Display for BrokerAccessError {
++    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        out.write_str(match self {
++            Self::SignedOut => "Sign in to restore this mailbox.",
++            Self::Unavailable => "The mailbox broker is unavailable.",
++        })
++    }
++}
++
++impl std::error::Error for BrokerAccessError {}
++
++impl From<uniffi::UnexpectedUniFFICallbackError> for BrokerAccessError {
++    fn from(_: uniffi::UnexpectedUniFFICallbackError) -> Self {
++        Self::Unavailable
++    }
++}
++
++/// The authenticated Nimbra profile owned by the front end. Never persist provider tokens.
++#[uniffi::export(with_foreign)]
++pub trait MailboxAccess: Send + Sync {
++    fn token(
++        &self,
++        id: String,
++        audience: String,
++        force: bool,
++        timeout_ms: u64,
++    ) -> Result<String, BrokerAccessError>;
++}
++
++pub(crate) struct Source {
++    id: String,
++    local_id: String,
++    access: Arc<dyn MailboxAccess>,
++    enabled: AtomicBool,
++    force: Mutex<bool>,
++}
++
++impl Source {
++    pub(crate) fn new(id: String, local_id: String, access: Arc<dyn MailboxAccess>) -> Self {
++        Self {
++            id,
++            local_id,
++            access,
++            enabled: AtomicBool::new(true),
++            force: Mutex::new(false),
++        }
++    }
++
++    pub(crate) fn disable(&self) {
++        self.enabled.store(false, Ordering::Release);
++    }
++}
++
++impl broker::AccessSource for Source {
++    fn access(&self, audience: broker::Audience, timeout: Duration) -> anyhow::Result<String> {
++        let signed_out = || mail::SignedOut {
++            account: self.local_id.clone(),
++        };
++        if !self.enabled.load(Ordering::Acquire) {
++            return Err(signed_out().into());
++        }
++        let audience = match audience {
++            broker::Audience::Mail => "mail",
++            broker::Audience::Profile => "profile",
++        };
++        let force = std::mem::take(&mut *crate::engine::locked(&self.force));
++        let token = self
++            .access
++            .token(
++                self.id.clone(),
++                audience.into(),
++                force,
++                timeout.as_millis() as u64,
++            )
++            .map_err(|error| match error {
++                BrokerAccessError::SignedOut => anyhow::Error::from(signed_out()),
++                BrokerAccessError::Unavailable => anyhow::Error::from(mail::Offline),
++            })?;
++        if !self.enabled.load(Ordering::Acquire) {
++            return Err(signed_out().into());
++        }
++        anyhow::ensure!(
++            !token.is_empty()
++                && token.len() <= 16_384
++                && token.bytes().all(|byte| byte.is_ascii_graphic()),
++            "Invalid provider token."
++        );
++        Ok(token)
++    }
++
++    fn invalidate(&self, _: &str) {
++        *crate::engine::locked(&self.force) = true;
++    }
++}
+diff --git a/crates/nimbra-ffi/src/engine.rs b/crates/nimbra-ffi/src/engine.rs
+index 54bc21e79bc4935347d36d3b7c3cd35ec35ebe29..3ef345305cf3923756f60c4ea16d6755b7fa14af 100644
+--- a/crates/nimbra-ffi/src/engine.rs
++++ b/crates/nimbra-ffi/src/engine.rs
+@@ -62,6 +62,7 @@ pub struct Engine {
+     microsoft: Option<microsoft::Config>,
+     settings: Mutex<Settings>,
+     open: Mutex<HashMap<String, Arc<Open>>>,
++    brokered: Mutex<HashMap<String, Arc<crate::broker::Source>>>,
+     pending: Mutex<HashMap<String, Pending>>,
+     /// Numbers the messages handed to `queue_send` (the core's "composer").
+     pub(crate) sends: Mutex<u64>,
+@@ -109,6 +110,7 @@ impl Engine {
+             microsoft,
+             settings: Mutex::new(settings),
+             open: Mutex::new(HashMap::new()),
++            brokered: Mutex::new(HashMap::new()),
+             pending: Mutex::new(HashMap::new()),
+             sends: Mutex::new(0),
+             waiting: Mutex::new(HashMap::new()),
+@@ -130,11 +132,15 @@ impl Engine {
+ 
+     /// The accounts on this device, in their order. Memory only.
+     pub fn accounts(&self) -> Vec<Account> {
++        let brokered = locked(&self.brokered);
+         let settings = locked(&self.settings);
+         let default = settings.default_account().map(String::from);
+         settings
+             .accounts
+             .iter()
++            .filter(|account| {
++                !nimbra_core::broker::is_linked(account) || brokered.contains_key(&account.id)
++            })
+             .map(|account| Account {
+                 id: account.id.clone(),
+                 email: account.email.clone(),
+@@ -144,6 +150,65 @@ impl Engine {
+             .collect()
+     }
+ 
++    /// Installs the authenticated profile's broker mailboxes. Pass an empty list and no
++    /// callback on logout. The callback stays in memory; no provider credentials are written.
++    pub fn set_broker_mailboxes(
++        &self,
++        mailboxes: Vec<crate::BrokerMailbox>,
++        access: Option<Arc<dyn crate::MailboxAccess>>,
++    ) -> Result<()> {
++        use nimbra_core::broker;
++        let mut next = HashMap::new();
++        let mut restored = Vec::new();
++        if !mailboxes.is_empty() && access.is_none() {
++            return Err(NimbraError::invalid("A mailbox access source is required."));
++        }
++        for mailbox in mailboxes {
++            let id = broker::local_id(&mailbox.id)?;
++            let account = broker::account(id.clone(), mailbox.email, &mailbox.provider)?;
++            let source = Arc::new(crate::broker::Source::new(
++                mailbox.id,
++                id.clone(),
++                access.as_ref().unwrap().clone(),
++            ));
++            if next.insert(id, source).is_some() {
++                return Err(NimbraError::invalid("Duplicate linked mailbox id."));
++            }
++            restored.push(account);
++        }
++        let mut brokered = locked(&self.brokered);
++        self.change_settings(|settings| {
++            for account in &restored {
++                if settings.accounts.iter().any(|old| {
++                    old.id == account.id && (!broker::is_linked(old) || old.oauth != account.oauth)
++                }) {
++                    return Err(NimbraError::invalid(
++                        "A linked mailbox conflicts with a local account id.",
++                    ));
++                }
++            }
++            for account in restored {
++                if let Some(old) = settings
++                    .accounts
++                    .iter_mut()
++                    .find(|old| old.id == account.id)
++                {
++                    *old = account;
++                } else {
++                    settings.accounts.push(account);
++                }
++            }
++            Ok(())
++        })?;
++        let mut open = locked(&self.open);
++        for (id, source) in brokered.drain() {
++            source.disable();
++            open.remove(&id);
++        }
++        *brokered = next;
++        Ok(())
++    }
++
+     /// The account new messages are from unless another is picked. Disk.
+     pub fn set_default_account(&self, account_id: String) -> Result<()> {
+         self.change_settings(|settings| {
+@@ -1264,7 +1329,9 @@ fn already_here(email: &str) -> NimbraError {
+ pub(crate) fn kind_of(account: &AccountRef) -> AccountKind {
+     match (&account.servers, account.oauth.as_deref()) {
+         (None, _) => AccountKind::Gmail,
+-        (Some(_), Some(microsoft::PROVIDER)) => AccountKind::Microsoft,
++        (Some(_), Some(microsoft::PROVIDER | nimbra_core::broker::MICROSOFT)) => {
++            AccountKind::Microsoft
++        }
+         (Some(_), _) => AccountKind::Imap,
+     }
+ }
+@@ -1400,34 +1467,54 @@ impl Engine {
+     /// The account's connection and store, opened on first use with its sign-in from the
+     /// Keychain.
+     pub(crate) fn connect(&self, account_id: &str) -> Result<Arc<Open>> {
+-        if let Some(open) = locked(&self.open).get(account_id) {
+-            return Ok(open.clone());
+-        }
++        use nimbra_core::broker;
++        let brokered = locked(&self.brokered);
+         let account = self
+             .account(account_id)?
+             .ok_or_else(|| NimbraError::invalid("There is no such account."))?;
+         let signed_out = || NimbraError::SignedOut {
+             account_id: Some(account.id.clone()),
+         };
+-        // As the Mac connects: the sign-in or password from the Keychain (`accounts`).
+-        let client: Arc<mail::Client> = match kind_of(&account) {
+-            AccountKind::Gmail => {
+-                let token = gmail::stored_refresh_token(&account.id)?.ok_or_else(signed_out)?;
+-                accounts::gmail_connection(self.google()?.clone(), token, &account)
+-            }
+-            _ => {
+-                let microsoft = if accounts::is_microsoft(&account) {
+-                    Some(self.microsoft()?)
+-                } else {
+-                    None
+-                };
+-                let credential =
+-                    accounts::stored_credential(&account.id, microsoft)?.ok_or_else(signed_out)?;
+-                accounts::imap_connection(&account, Some(credential)).ok_or_else(signed_out)?
++        let source = if broker::is_linked(&account) {
++            Some(brokered.get(account_id).cloned().ok_or_else(signed_out)?)
++        } else {
++            None
++        };
++        if let Some(open) = locked(&self.open).get(account_id) {
++            return Ok(open.clone());
++        }
++        drop(brokered);
++        // The native provider is the same for a brokered and a direct sign-in.
++        let client: Arc<mail::Client> = if let Some(source) = &source {
++            broker::connection(&account, source.clone()).ok_or_else(signed_out)?
++        } else {
++            match kind_of(&account) {
++                AccountKind::Gmail => {
++                    let token = gmail::stored_refresh_token(&account.id)?.ok_or_else(signed_out)?;
++                    accounts::gmail_connection(self.google()?.clone(), token, &account)
++                }
++                _ => {
++                    let microsoft = if accounts::is_microsoft(&account) {
++                        Some(self.microsoft()?)
++                    } else {
++                        None
++                    };
++                    let credential = accounts::stored_credential(&account.id, microsoft)?
++                        .ok_or_else(signed_out)?;
++                    accounts::imap_connection(&account, Some(credential)).ok_or_else(signed_out)?
++                }
+             }
+         };
+         let store = Arc::new(Store::open(&account.id)?);
+         client.keep_rows_in(&store);
++        let brokered = locked(&self.brokered);
++        if let Some(source) = &source
++            && !brokered
++                .get(account_id)
++                .is_some_and(|current| Arc::ptr_eq(current, source))
++        {
++            return Err(signed_out());
++        }
+         // Another thread may have opened it meanwhile: theirs is kept.
+         let open = Arc::new(Open { client, store });
+         Ok(locked(&self.open).entry(account.id).or_insert(open).clone())
+diff --git a/crates/nimbra-ffi/src/lib.rs b/crates/nimbra-ffi/src/lib.rs
+index 5954c9860afe5199fe833fc225dc2370847f33b3..bc03073e69bb5f7b5d34b1d7658c87dd5b754642 100644
+--- a/crates/nimbra-ffi/src/lib.rs
++++ b/crates/nimbra-ffi/src/lib.rs
+@@ -12,6 +12,7 @@
+ 
+ uniffi::setup_scaffolding!();
+ 
++mod broker;
+ mod composing;
+ mod dns;
+ mod engine;
+@@ -25,6 +26,7 @@ mod system_contacts;
+ mod types;
+ mod watching;
+ 
++pub use broker::{BrokerAccessError, BrokerMailbox, MailboxAccess};
+ pub use composing::{
+     draft_parts, message_html, message_html_quoting, split_draft_html, text_to_html,
+ };

@@ -949,8 +949,7 @@ pub fn clear(overrides: &Overrides, id: &str) -> Overrides {
 // ------------------------------------------------------------------ the file
 
 fn path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    Some(PathBuf::from(home).join("Library/Application Support/Nimbra/shortcuts.json"))
+    crate::system::data_file("shortcuts.json")
 }
 
 /// The overrides in a file's bytes: actions Nimbra knows, keys it can bind. Anything else

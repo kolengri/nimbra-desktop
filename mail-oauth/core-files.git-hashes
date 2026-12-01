@@ -1,0 +1,7 @@
+31c50702a299f866941d2c28e07cb91d520b9ee7 crates/nimbra-core/src/broker.rs
+e0ef1628bf407bf7d1563310766b166432eadc64 crates/nimbra-core/src/gmail.rs
+2204f4b039cb35ecf8c35a288e2e989254186ac7 crates/nimbra-core/src/lib.rs
+3220097c64e4ffdf24fd479b7f4ee5f5b2297be4 crates/nimbra-core/src/microsoft.rs
+ea1ac539c7d1b21aa0dc79efcea724d2669c3aef crates/nimbra-ffi/src/broker.rs
+3ef345305cf3923756f60c4ea16d6755b7fa14af crates/nimbra-ffi/src/engine.rs
+bc03073e69bb5f7b5d34b1d7658c87dd5b754642 crates/nimbra-ffi/src/lib.rs

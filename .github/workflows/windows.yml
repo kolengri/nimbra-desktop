@@ -1,0 +1,73 @@
+name: Windows desktop
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-x64:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - name: Make the patched GPUI
+        shell: bash
+        run: scripts/gpui-patch.sh sync
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Install portal build dependencies
+        run: npm ci --prefix portal --no-audit --no-fund
+      - name: Prepare the pinned mail engine
+        shell: bash
+        run: mail-oauth/prepare-core.sh desktop
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - uses: Swatinem/rust-cache@v2
+      - name: Run Windows tests
+        run: cargo test --locked --target x86_64-pc-windows-msvc
+      - name: Build unsigned MSIX and App Installer feed
+        env:
+          NIMBRA_SUPABASE_URL: ${{ vars.NIMBRA_SUPABASE_URL }}
+          NIMBRA_SUPABASE_PUBLISHABLE_KEY: ${{ vars.NIMBRA_SUPABASE_PUBLISHABLE_KEY }}
+        run: ./scripts/bundle-windows.ps1
+      - name: Start and close the release binary in demo mode
+        env:
+          NIMBRA_DEMO: '1'
+          NIMBRA_SCREEN: compose
+        run: |
+          $exe = 'target/x86_64-pc-windows-msvc/release/nimbra.exe'
+          $app = Start-Process $exe -PassThru
+          try {
+            $deadline = (Get-Date).AddSeconds(30)
+            do {
+              Start-Sleep -Milliseconds 250
+              $app.Refresh()
+              if ($app.HasExited) { throw "Nimbra exited during startup ($($app.ExitCode))." }
+            } until ($app.MainWindowHandle -ne 0 -or (Get-Date) -ge $deadline)
+            if ($app.MainWindowHandle -eq 0) { throw 'Nimbra did not open a window.' }
+            Start-Sleep -Seconds 2
+            $app.Refresh()
+            if ($app.HasExited) { throw "Nimbra exited before close ($($app.ExitCode))." }
+            if (-not $app.CloseMainWindow() -or -not $app.WaitForExit(15000) -or $app.ExitCode -ne 0) {
+              throw 'Nimbra did not close cleanly.'
+            }
+          } finally {
+            if (-not $app.HasExited) { $app.Kill() }
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nimbra-windows-x64-unsigned
+          path: |
+            artifacts/windows/*.msix
+            artifacts/windows/*.appinstaller
+          if-no-files-found: error

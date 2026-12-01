@@ -28,8 +28,16 @@ excludes=(--exclude .DS_Store --exclude target --exclude "$stamp")
 scratch=""
 trap '[[ -z "$scratch" ]] || rm -rf "$scratch"' EXIT
 
+hash_sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$@"
+  else
+    shasum -a 256 "$@"
+  fi
+}
+
 patch_sum() {
-  { echo "$version $sha256"; cat "$patch"; } | shasum -a 256 | cut -d' ' -f1
+  { echo "$version $sha256"; cat "$patch"; } | hash_sha256 | cut -d' ' -f1
 }
 
 # Unpacks the pristine crate into $1/third_party/gpui, verifying its checksum.
@@ -38,7 +46,7 @@ pristine_into() {
   mkdir -p "$dir/third_party"
   curl -fsSL --proto '=https' --retry 3 -o "$crate" \
     "https://static.crates.io/crates/gpui/gpui-$version.crate"
-  if [[ $(shasum -a 256 "$crate" | cut -d' ' -f1) != "$sha256" ]]; then
+  if [[ $(hash_sha256 "$crate" | cut -d' ' -f1) != "$sha256" ]]; then
     echo "gpui-patch: checksum mismatch for gpui-$version.crate" >&2
     exit 1
   fi
