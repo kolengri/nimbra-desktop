@@ -326,12 +326,12 @@ index 71a96beb3431b24c8bd6d84b3f0447f353f697be..3220097c64e4ffdf24fd479b7f4ee5f5
              access: Mutex::new(self.access.lock().unwrap().clone()),
 diff --git a/crates/nimbra-ffi/src/broker.rs b/crates/nimbra-ffi/src/broker.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..ea1ac539c7d1b21aa0dc79efcea724d2669c3aef
+index 0000000000000000000000000000000000000000..9aeacf9de7a7cbd2b1a3cea95ec149fce7dfe9c1
 --- /dev/null
 +++ b/crates/nimbra-ffi/src/broker.rs
-@@ -0,0 +1,113 @@
+@@ -0,0 +1,109 @@
++use std::sync::Arc;
 +use std::sync::atomic::{AtomicBool, Ordering};
-+use std::sync::{Arc, Mutex};
 +use std::time::Duration;
 +
 +use nimbra_core::{broker, mail};
@@ -373,9 +373,10 @@ index 0000000000000000000000000000000000000000..ea1ac539c7d1b21aa0dc79efcea724d2
 +        &self,
 +        id: String,
 +        audience: String,
-+        force: bool,
 +        timeout_ms: u64,
 +    ) -> Result<String, BrokerAccessError>;
++
++    fn reject_token(&self, id: String, refused: String);
 +}
 +
 +pub(crate) struct Source {
@@ -383,7 +384,6 @@ index 0000000000000000000000000000000000000000..ea1ac539c7d1b21aa0dc79efcea724d2
 +    local_id: String,
 +    access: Arc<dyn MailboxAccess>,
 +    enabled: AtomicBool,
-+    force: Mutex<bool>,
 +}
 +
 +impl Source {
@@ -393,7 +393,6 @@ index 0000000000000000000000000000000000000000..ea1ac539c7d1b21aa0dc79efcea724d2
 +            local_id,
 +            access,
 +            enabled: AtomicBool::new(true),
-+            force: Mutex::new(false),
 +        }
 +    }
 +
@@ -414,15 +413,9 @@ index 0000000000000000000000000000000000000000..ea1ac539c7d1b21aa0dc79efcea724d2
 +            broker::Audience::Mail => "mail",
 +            broker::Audience::Profile => "profile",
 +        };
-+        let force = std::mem::take(&mut *crate::engine::locked(&self.force));
 +        let token = self
 +            .access
-+            .token(
-+                self.id.clone(),
-+                audience.into(),
-+                force,
-+                timeout.as_millis() as u64,
-+            )
++            .token(self.id.clone(), audience.into(), timeout.as_millis() as u64)
 +            .map_err(|error| match error {
 +                BrokerAccessError::SignedOut => anyhow::Error::from(signed_out()),
 +                BrokerAccessError::Unavailable => anyhow::Error::from(mail::Offline),
@@ -439,8 +432,11 @@ index 0000000000000000000000000000000000000000..ea1ac539c7d1b21aa0dc79efcea724d2
 +        Ok(token)
 +    }
 +
-+    fn invalidate(&self, _: &str) {
-+        *crate::engine::locked(&self.force) = true;
++    fn invalidate(&self, refused: &str) {
++        if self.enabled.load(Ordering::Acquire) {
++            self.access
++                .reject_token(self.id.clone(), refused.to_owned());
++        }
 +    }
 +}
 diff --git a/crates/nimbra-ffi/src/engine.rs b/crates/nimbra-ffi/src/engine.rs

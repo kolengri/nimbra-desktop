@@ -696,7 +696,7 @@ pub fn editor_keys() -> serde_json::Value {
 
 // ------------------------------------------------------------------ glyphs
 
-/// A key as the Mac writes it: "cmd-shift-b" is ⇧⌘B, "g i" is G I.
+/// A shortcut label using the host's modifier names.
 pub fn glyph(key: &str) -> String {
     key.split_whitespace()
         .map(step_glyph)
@@ -718,16 +718,16 @@ fn step_glyph(step: &str) -> String {
         out.push_str("fn ");
     }
     if m.control {
-        out.push('⌃');
+        out.push_str(if cfg!(windows) { "Ctrl+" } else { "⌃" });
     }
     if m.alt {
-        out.push('⌥');
+        out.push_str(if cfg!(windows) { "Alt+" } else { "⌥" });
     }
     if m.shift {
-        out.push('⇧');
+        out.push_str(if cfg!(windows) { "Shift+" } else { "⇧" });
     }
     if m.platform {
-        out.push('⌘');
+        out.push_str(if cfg!(windows) { "Win+" } else { "⌘" });
     }
     let name = match k.key.as_str() {
         "enter" => "↵".to_string(),
@@ -774,22 +774,25 @@ pub fn caps(keys: &[String]) -> Vec<(String, Vec<String>)> {
     caps
 }
 
-/// The keys to show where room is short (the ? sheet, tooltips, the menu bar): without
-/// the ⌃ twin of a ⌘ key.
+/// In compact labels, prefer Ctrl on Windows and Command on macOS when both are bound.
 pub fn compact(keys: &[String]) -> Vec<String> {
     let twin_of = |key: &str| -> Option<String> {
-        let k = Keystroke::parse(key).ok()?;
-        if key.contains(' ') || !k.modifiers.control || k.modifiers.platform {
+        let mut k = Keystroke::parse(key).ok()?;
+        let (alternate, preferred) = if cfg!(windows) {
+            (&mut k.modifiers.platform, &mut k.modifiers.control)
+        } else {
+            (&mut k.modifiers.control, &mut k.modifiers.platform)
+        };
+        if key.contains(' ') || !*alternate || *preferred {
             return None;
         }
-        let mut cmd = k.clone();
-        cmd.modifiers.control = false;
-        cmd.modifiers.platform = true;
-        Some(cmd.unparse())
+        *alternate = false;
+        *preferred = true;
+        Some(k.unparse())
     };
     let shown: Vec<String> = keys
         .iter()
-        .filter(|key| twin_of(key).is_none_or(|cmd| !keys.contains(&cmd)))
+        .filter(|key| twin_of(key).is_none_or(|twin| !keys.contains(&twin)))
         .cloned()
         .collect();
     caps(&shown).into_iter().map(|(glyph, _)| glyph).collect()
@@ -1023,6 +1026,15 @@ pub fn save() {
 mod tests {
     use super::*;
 
+    // GPUI accepts "cmd" on every host and serializes the platform modifier with its native name.
+    const PLATFORM_KEY: &str = if cfg!(windows) {
+        "win"
+    } else if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "super"
+    };
+
     /// The bindings `main.rs` had before the table, for the actions now in it:
     /// (key, context, action).
     const BEFORE: &[(&str, Option<&str>, &str)] = &[
@@ -1208,37 +1220,52 @@ mod tests {
     }
 
     #[test]
-    fn keys_read_as_on_the_mac() {
-        // The Mac's order: ⌃⌥⇧⌘.
-        assert_eq!(glyph("cmd-shift-b"), "⇧⌘B");
-        assert_eq!(glyph("cmd-f"), "⌘F");
-        assert_eq!(glyph("ctrl-alt-shift-cmd-x"), "⌃⌥⇧⌘X");
-        assert_eq!(glyph("cmd-enter"), "⌘↵");
+    fn key_labels_use_the_platform_modifiers() {
+        if cfg!(windows) {
+            assert_eq!(glyph("win-shift-b"), "Shift+Win+B");
+            assert_eq!(glyph("ctrl-alt-shift-win-x"), "Ctrl+Alt+Shift+Win+X");
+            assert_eq!(glyph("ctrl-enter"), "Ctrl+↵");
+            assert_eq!(glyph("win-backspace"), "Win+⌫");
+            assert_eq!(glyph("shift-down"), "Shift+↓");
+            assert_eq!(glyph("shift-j"), "Shift+J");
+            assert_eq!(glyph("win-["), "Win+[");
+            assert_eq!(glyph("shift-space"), "Shift+Space");
+        } else {
+            assert_eq!(glyph("cmd-shift-b"), "⇧⌘B");
+            assert_eq!(glyph("cmd-f"), "⌘F");
+            assert_eq!(glyph("ctrl-alt-shift-cmd-x"), "⌃⌥⇧⌘X");
+            assert_eq!(glyph("cmd-enter"), "⌘↵");
+            assert_eq!(glyph("cmd-backspace"), "⌘⌫");
+            assert_eq!(glyph("shift-down"), "⇧↓");
+            assert_eq!(glyph("shift-j"), "⇧J");
+            assert_eq!(glyph("cmd-["), "⌘[");
+            assert_eq!(glyph("shift-space"), "⇧Space");
+        }
         assert_eq!(glyph("backspace"), "⌫");
-        assert_eq!(glyph("cmd-backspace"), "⌘⌫");
         assert_eq!(glyph("up"), "↑");
-        assert_eq!(glyph("shift-down"), "⇧↓");
         assert_eq!(glyph("e"), "E");
-        assert_eq!(glyph("shift-j"), "⇧J");
         assert_eq!(glyph("g i"), "G I");
         assert_eq!(glyph("?"), "?");
         assert_eq!(glyph("shift-/"), "?");
         assert_eq!(glyph("/"), "/");
-        assert_eq!(glyph("cmd-["), "⌘[");
         assert_eq!(glyph("space"), "Space");
-        assert_eq!(glyph("shift-space"), "⇧Space");
         assert_eq!(glyph("home"), "Home");
         assert_eq!(glyph("f5"), "F5");
         assert_eq!(glyph("escape"), "esc");
     }
 
     #[test]
-    fn short_lists_leave_out_the_control_twins_and_doubles() {
-        let keys = |list: &[&str]| list.iter().map(|k| k.to_string()).collect::<Vec<_>>();
-        assert_eq!(compact(&keys(&["h", "cmd-k", "ctrl-k"])), ["H", "⌘K"]);
+    fn short_lists_show_the_preferred_twin_and_remove_doubles() {
+        let keys = |list: &[&str]| {
+            list.iter()
+                .map(|k| normalize(k).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let preferred = if cfg!(windows) { "Ctrl+K" } else { "⌘K" };
+        assert_eq!(compact(&keys(&["h", "cmd-k", "ctrl-k"])), ["H", preferred]);
         assert_eq!(compact(&keys(&["?", "shift-/"])), ["?"]);
-        // A ⌃ key with no ⌘ twin stays.
-        assert_eq!(compact(&keys(&["ctrl-y"])), ["⌃Y"]);
+        assert_eq!(compact(&keys(&["ctrl-y"])), [glyph("ctrl-y")]);
+        assert_eq!(compact(&keys(&["cmd-y"])), [glyph("cmd-y")]);
         assert_eq!(
             caps(&keys(&["?", "shift-/", "x"])),
             [
@@ -1250,14 +1277,17 @@ mod tests {
 
     #[test]
     fn keys_have_one_spelling() {
-        assert_eq!(normalize("shift-cmd-b").as_deref(), Some("cmd-shift-b"));
         assert_eq!(
-            normalize("alt-shift-cmd-i").as_deref(),
-            Some("alt-cmd-shift-i")
+            normalize("shift-cmd-b").unwrap(),
+            format!("{PLATFORM_KEY}-shift-b")
+        );
+        assert_eq!(
+            normalize("alt-shift-cmd-i").unwrap(),
+            format!("alt-{PLATFORM_KEY}-shift-i")
         );
         assert_eq!(normalize("J").as_deref(), Some("shift-j"));
         assert_eq!(normalize("g  i").as_deref(), Some("g i"));
-        assert_eq!(normalize("cmd--").as_deref(), Some("cmd--"));
+        assert_eq!(normalize("cmd--").unwrap(), format!("{PLATFORM_KEY}--"));
         assert_eq!(normalize(""), None);
         assert_eq!(normalize("shift"), None);
         assert_eq!(normalize("a b c"), None);
@@ -1331,8 +1361,11 @@ mod tests {
             );
         }
         // ⌘K is Snooze, and Link in the editor; they never take it from each other.
-        assert!(losers(&none, "link", &["cmd-k".into()]).is_empty());
-        assert_eq!(losers(&none, "bold", &["cmd-s".into()]), ["save-draft"]);
+        assert!(losers(&none, "link", &[format!("{PLATFORM_KEY}-k")]).is_empty());
+        assert_eq!(
+            losers(&none, "bold", &[format!("{PLATFORM_KEY}-s")]),
+            ["save-draft"]
+        );
     }
 
     #[test]
@@ -1347,8 +1380,14 @@ mod tests {
         assert_eq!(context_for(send, "cmd-enter"), Some(COMPOSER));
         // The page gets the keys in effect.
         let keys = editor_keys();
-        assert_eq!(keys["bold"], serde_json::json!(["cmd-b", "ctrl-b"]));
-        assert_eq!(keys["send"], serde_json::json!(["cmd-enter", "ctrl-enter"]));
+        assert_eq!(
+            keys["bold"],
+            serde_json::json!([format!("{PLATFORM_KEY}-b"), "ctrl-b"])
+        );
+        assert_eq!(
+            keys["send"],
+            serde_json::json!([format!("{PLATFORM_KEY}-enter"), "ctrl-enter"])
+        );
     }
 
     #[test]

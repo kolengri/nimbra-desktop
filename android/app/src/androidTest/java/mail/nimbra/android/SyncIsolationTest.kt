@@ -179,8 +179,8 @@ class SyncIsolationTest {
     }
 
     @Test fun nativeVerifierConnectsToTheSelectedImapServerAndKeepsSecretsUntouchedOnFailure() {
-        val context = InstrumentationRegistry.getInstrumentation().targetContext
-        val dir = File(context.cacheDir, "enrollment-fixture").apply { mkdirs() }
+        val context = newFixtureApplication()
+        val dir = File(context.noBackupFilesDir, "mail")
         val id = "1234567890abcdef1234567890abcdef"
         val loopback = InetAddress.getByName("127.0.0.1")
         ServerSocket(0, 1, loopback).use { listener ->
@@ -192,7 +192,7 @@ class SyncIsolationTest {
             val thread = Executors.newSingleThreadExecutor()
             try {
                 val tls = thread.submit<Int> { listener.accept().use { it.getInputStream().read() } }
-                Engine(EngineConfig(null, null, null, false), dir.absolutePath, File(dir, "cache").absolutePath, store).use { engine ->
+                Engine(EngineConfig(null, null, null, false), dir.absolutePath, File(context.cacheDir, "mail").absolutePath, store).use { engine ->
                     val entries = JSONArray().put(JSONObject().put("id", id).put("password", "test-only"))
                     val selected = MailServer("127.0.0.1", listener.localPort.toUShort(), ServerSecurity.TLS)
                     val connections = MailServers("fixture", selected, selected)

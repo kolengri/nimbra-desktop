@@ -59,8 +59,8 @@ jobs:
         run: npm ci --prefix portal --no-audit --no-fund
       - name: Test provider return to the device workspace
         run: npm test --prefix portal
-      - name: Test desktop registration packaging
-        run: node --test scripts/desktop-oauth.test.mjs
+      - name: Test desktop registration packaging and composer shortcuts
+        run: node --test scripts/desktop-oauth.test.mjs scripts/editor-shortcuts.test.mjs
       - name: Make the patched GPUI
         run: scripts/gpui-patch.sh sync
       - name: Prepare the pinned mail engine

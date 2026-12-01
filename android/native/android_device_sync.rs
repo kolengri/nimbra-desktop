@@ -163,18 +163,19 @@ impl Engine {
     pub fn android_sync_apply_signatures(&self, request: String) -> Result<Option<String>> {
         let request = decode(&request)?;
         let address = string(&request, "address")?;
+        let expected_id = request["expected_account_id"].as_str();
+        let brokered = locked(&self.brokered);
         let mut live = locked(&self.settings);
-        let Some(account) = live
-            .accounts
-            .iter()
-            .find(|account| account.email.eq_ignore_ascii_case(address))
-        else {
+        let mut candidates = live.accounts.iter().filter(|account| {
+            expected_id.is_none_or(|id| id == account.id)
+                && account.email.eq_ignore_ascii_case(address)
+                && (!nimbra_core::broker::is_linked(account) || brokered.contains_key(&account.id))
+        });
+        let Some(account) = candidates.next() else {
             return Ok(None);
         };
         let account_id = account.id.clone();
-        if request["expected_account_id"]
-            .as_str()
-            .is_some_and(|id| id != account_id)
+        if candidates.next().is_some()
             || signature_set(&live, &account_id) != request["expected_local"]
         {
             return Ok(None);

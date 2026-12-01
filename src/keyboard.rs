@@ -733,7 +733,11 @@ mod tests {
         };
         let key = |k: &str| Piece::Key(k.into());
         let word = |w: &str| Piece::Word(w.into());
-        assert_eq!(pieces_with(&[a("snooze")], defaults), [key("H"), key("⌘K")]);
+        let snooze_chord = if cfg!(windows) { "Ctrl+K" } else { "⌘K" };
+        assert_eq!(
+            pieces_with(&[a("snooze")], defaults),
+            [key("H"), key(snooze_chord)]
+        );
         assert_eq!(
             pieces_with(&[Cap::GoTo], defaults),
             [
