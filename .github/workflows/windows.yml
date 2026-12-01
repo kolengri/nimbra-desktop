@@ -37,16 +37,24 @@ jobs:
         run: cargo test --locked --target x86_64-pc-windows-msvc
       - name: Build unsigned MSIX and App Installer feed
         env:
+          # Keep source locations for startup crashes on the runner. The MSIX contains no PDB.
+          CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
           NIMBRA_SUPABASE_URL: ${{ vars.NIMBRA_SUPABASE_URL }}
           NIMBRA_SUPABASE_PUBLISHABLE_KEY: ${{ vars.NIMBRA_SUPABASE_PUBLISHABLE_KEY }}
         run: ./scripts/bundle-windows.ps1
       - name: Start and close the release binary in demo mode
+        id: smoke
         env:
           NIMBRA_DEMO: '1'
           NIMBRA_SCREEN: compose
+          RUST_BACKTRACE: '1'
         run: |
           $exe = 'target/x86_64-pc-windows-msvc/release/nimbra.exe'
-          $app = Start-Process $exe -PassThru
+          $dumpDir = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/nimbra-crash"
+          $key = New-Item -Force 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\nimbra.exe'
+          New-ItemProperty $key.PSPath -Name DumpFolder -PropertyType ExpandString -Value $dumpDir.FullName -Force | Out-Null
+          New-ItemProperty $key.PSPath -Name DumpType -PropertyType DWord -Value 1 -Force | Out-Null
+          $app = Start-Process $exe -PassThru -RedirectStandardError "$env:RUNNER_TEMP/nimbra-stderr.log"
           try {
             $deadline = (Get-Date).AddSeconds(30)
             do {
@@ -63,6 +71,21 @@ jobs:
             }
           } finally {
             if (-not $app.HasExited) { $app.Kill() }
+          }
+      - name: Read startup crash diagnostics
+        if: failure() && steps.smoke.outcome == 'failure'
+        run: |
+          Get-Content "$env:RUNNER_TEMP/nimbra-stderr.log" -ErrorAction SilentlyContinue
+          Get-WinEvent -FilterHashtable @{LogName='Application'; Id=1000,1001; StartTime=(Get-Date).AddMinutes(-5)} -ErrorAction SilentlyContinue |
+            Where-Object Message -Match 'nimbra\.exe' | Select-Object -ExpandProperty Message
+          $dump = Get-ChildItem "$env:RUNNER_TEMP/nimbra-crash" -Filter '*.dmp' | Select-Object -First 1
+          if ($dump) {
+            $cdb = "${env:ProgramFiles(x86)}\Windows Kits\10\Debuggers\x64\cdb.exe"
+            if (Test-Path $cdb) {
+              & $cdb -y 'target/x86_64-pc-windows-msvc/release' -z $dump.FullName -c '.exr -1; .ecxr; k; q'
+            } elseif (Get-Command lldb -ErrorAction SilentlyContinue) {
+              lldb --batch --core $dump.FullName -o 'thread backtrace all' target/x86_64-pc-windows-msvc/release/nimbra.exe
+            }
           }
       - uses: actions/upload-artifact@v4
         with:

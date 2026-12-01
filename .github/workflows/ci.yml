@@ -30,7 +30,7 @@ jobs:
 
   check:
     name: Format, lint and test
-    runs-on: macos-latest
+    runs-on: macos-26-intel
     defaults:
       run:
         working-directory: desktop
