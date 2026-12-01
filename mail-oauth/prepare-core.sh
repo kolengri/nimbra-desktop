@@ -60,10 +60,12 @@ case "${1:-}" in
     trap 'rm -rf "$scratch"' EXIT
     if [[ ! -f $vendor/nimbra-core/.cargo-checksum.json ]]; then
       git init -q "$scratch/core"
+      # Both checkout and patch application must preserve the pinned release bytes.
+      git -C "$scratch/core" config core.autocrlf false
       origin=https://github.com/nimbra-mail/core
       if git -C "$sibling" cat-file -e "$revision^{commit}" 2>/dev/null; then origin="$sibling"; fi
       git -C "$scratch/core" fetch -q --depth=1 "$origin" "$revision"
-      git -C "$scratch/core" -c core.autocrlf=false checkout -q --detach FETCH_HEAD
+      git -C "$scratch/core" checkout -q --detach FETCH_HEAD
       apply_tree "$scratch/core"
       mkdir "$scratch/vendor"
       cp -R "$scratch/core/crates/nimbra-core" "$scratch/vendor/nimbra-core"
