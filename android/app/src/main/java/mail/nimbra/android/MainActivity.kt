@@ -19,6 +19,7 @@ import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
 import java.text.DateFormat
 import java.util.Date
+import java.util.UUID
 import org.json.JSONObject
 import uniffi.nimbra_ffi.Account
 import uniffi.nimbra_ffi.AccountKind
@@ -48,11 +49,16 @@ internal class MainActivity : Activity() {
     private var rows = emptyList<ThreadRow>()
     private var nextPage: String? = null
     private var loaded = false
+    private var folderLoadPending = false
     private var busy = false
     private var reloadAfterWorkspace = false
     private var workspaceUpdate = false
     private var resumed = false
     private var readerThread: String? = null
+    private var draftKey: String? = null
+    private lateinit var pendingDrafts: PendingComposerDrafts
+    private var lastSaved: ComposerDraft? = null
+    private var captureDraft: (() -> ComposerDraft)? = null
     private var presentation = Presentation()
     private var unregisterBack: (() -> Unit)? = null
     private var back: (() -> Unit)? = null
@@ -73,7 +79,24 @@ internal class MainActivity : Activity() {
         setContentView(views.root)
         applyWindowInsets()
         views.screen("Nimbra", null)
+        pendingDrafts = PendingComposerDrafts(savedInstanceState)
         reloadAccounts()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        checkpointComposer()
+        pendingDrafts.saveState(outState, draftKey)
+        super.onSaveInstanceState(outState)
+    }
+
+    private fun checkpointComposer() {
+        val key = draftKey ?: return
+        val draft = captureDraft?.invoke() ?: return
+        if (draft != lastSaved) {
+            runCatching { draft.save(app.secretStore, key) }
+                .onSuccess { lastSaved = draft }
+                .onFailure { views.report("Could not save this draft on the device.") }
+        }
     }
 
     @Suppress("DEPRECATION")
@@ -102,9 +125,11 @@ internal class MainActivity : Activity() {
             reloadAfterWorkspace = false
             workspaceReconciled()
         }
+        applyWorkspaceIfIdle()
     }
 
     override fun onPause() {
+        checkpointComposer()
         resumed = false
         app.workspace.mailHidden(this)
         super.onPause()
@@ -115,14 +140,31 @@ internal class MainActivity : Activity() {
         applyWorkspaceIfIdle()
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && resumed) applyWorkspaceIfIdle()
+    }
+
+    private fun canRestoreComposer() = resumed && hasWindowFocus() && !isFinishing && !isDestroyed &&
+        !busy && back == null && draftKey == null && pendingMenuAction == null
+
     private fun applyWorkspaceIfIdle() {
-        if (!workspaceUpdate || !resumed || busy || back != null) return
+        if (!canRestoreComposer()) return
+        if (!workspaceUpdate && availableDraft() == null) {
+            if (folderLoadPending) {
+                folderLoadPending = false
+                loadFolder()
+            }
+            return
+        }
         workspaceUpdate = false
         submit("Updating workspace…", { accounts() to Presentation.read(androidSyncSettings()) }, { (found, preferences) ->
-            if (accounts == found && presentation == preferences) return@submit
+            val changed = accounts != found || presentation != preferences
             accounts = found
             presentation = preferences
-            updateAppearance()
+            if (changed) updateAppearance()
+            if (restoreComposer()) return@submit
+            if (!changed) return@submit
             val retained = found.firstOrNull { it.id == active?.id }
             val next = retained ?: found.firstOrNull { it.isDefault } ?: found.firstOrNull()
             if (next == null) {
@@ -154,10 +196,16 @@ internal class MainActivity : Activity() {
     }
 
     private fun reloadAccounts(preferred: String? = null) {
-        submit("Opening Nimbra…", { accounts() to Presentation.read(androidSyncSettings()) }, { (found, preferences) ->
+        val keys = pendingDrafts.unloadedKeys()
+        submit("Opening Nimbra…", {
+            Triple(accounts(), Presentation.read(androidSyncSettings()),
+                keys.associateWith { key -> runCatching { ComposerDraft.load(app.secretStore, key) } })
+        }, { (found, preferences, saved) ->
             presentation = preferences
             updateAppearance()
             accounts = found
+            saved.forEach { (key, result) -> result.onSuccess { pendingDrafts.loaded(key, it) } }
+            if (restoreComposer()) return@submit
             val account = found.firstOrNull { it.id == preferred }
                 ?: found.firstOrNull { it.isDefault }
                 ?: found.firstOrNull()
@@ -167,7 +215,28 @@ internal class MainActivity : Activity() {
             } else {
                 selectAccount(account)
             }
+            if (saved.values.any { it.isFailure }) {
+                AlertDialog.Builder(views.context).setMessage("Could not reopen the encrypted draft on this device.")
+                    .setPositiveButton("OK", null).show()
+            }
         })
+    }
+
+    private fun availableDraft() = pendingDrafts.availableKey(accounts.mapTo(mutableSetOf()) { it.id })
+
+    private fun restoreComposer(): Boolean {
+        if (!canRestoreComposer()) return false
+        val key = availableDraft() ?: return false
+        val draft = pendingDrafts.take(key)
+        val account = accounts.first { it.id == draft.accountId }
+        folderLoadPending = false
+        draftKey = key
+        active = account
+        lastSaved = draft
+        compose(draft.to, draft.subject, draft.body, draft.reply, restored = true,
+            returnTo = { selectAccount(account) })
+        if (draft.checkSent) views.report("Delivery may have started. Check Sent before sending again.")
+        return true
     }
 
     private fun updateAppearance() {
@@ -192,7 +261,7 @@ internal class MainActivity : Activity() {
         content.addView(views.button("Google") { openWorkspace("google") })
         content.addView(views.button("Outlook") { openWorkspace("microsoft") })
         content.addView(views.button("Add IMAP account", ::showSetup))
-        if (workspaceUpdate) handler.post(::applyWorkspaceIfIdle)
+        handler.post(::applyWorkspaceIfIdle)
     }
 
     private fun showSetup() {
@@ -333,12 +402,18 @@ internal class MainActivity : Activity() {
     }
 
     private fun openFolder(selected: Folder) {
-        val account = active ?: return
         folder = selected
         rows = emptyList()
         nextPage = null
         loaded = false
+        // The idle check gives locally recoverable editors priority over provider I/O.
+        folderLoadPending = true
         renderMailbox()
+    }
+
+    private fun loadFolder() {
+        val account = active ?: return
+        val selected = folder
         submit("Opening ${selected.title}…", {
             cachedThreads(account.id, selected.mailbox) to mailboxes(account.id).mapNotNull { entry ->
                 Folder.of(entry.mailbox, entry.name)
@@ -408,7 +483,7 @@ internal class MainActivity : Activity() {
             content.addView(views.cell(row.sender, headline, preview, details, row.unread) { read(row) })
         }
         if (nextPage != null) content.addView(views.button("Load more", ::loadMore))
-        if (workspaceUpdate) handler.post(::applyWorkspaceIfIdle)
+        handler.post(::applyWorkspaceIfIdle)
     }
 
     private fun read(row: ThreadRow) {
@@ -504,23 +579,41 @@ internal class MainActivity : Activity() {
         subject: String = "",
         body: String = "",
         reply: ReplyRef? = null,
+        restored: Boolean = false,
         returnTo: () -> Unit = ::renderMailbox,
     ) {
         val account = active ?: return
+        if (!restored) {
+            draftKey = UUID.randomUUID().toString()
+            lastSaved = null
+        }
+        val key = checkNotNull(draftKey)
         readerThread = null
         val screen = views.screen(if (reply == null) "New message" else "Reply", account.email)
         val content = views.scrolling(screen)
         val toField = views.field(content, "To", ImapAccountForm.ADDRESS_INPUT, to)
         val subjectField = views.field(content, "Subject", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES, subject)
         val bodyField = views.field(content, "Message", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES, body, lines = 6)
+        val snapshot = { ComposerDraft(account.id, toField.text.toString(), subjectField.text.toString(),
+            bodyField.text.toString(), reply, lastSaved?.checkSent == true) }
+        captureDraft = snapshot
+        fun leave() {
+            draftKey = null
+            captureDraft = null
+            lastSaved = null
+            hideKeyboard()
+            returnTo()
+        }
+        fun discard() {
+            runCatching { ComposerDraft.discard(app.secretStore, key) }.onSuccess { leave() }.onFailure(::reportFailure)
+        }
         val cancel: () -> Unit = {
-            if (toField.text.toString() == to && subjectField.text.toString() == subject && bodyField.text.toString() == body) {
-                hideKeyboard()
-                returnTo()
+            if (!restored && toField.text.toString() == to && subjectField.text.toString() == subject && bodyField.text.toString() == body) {
+                discard()
             } else {
                 AlertDialog.Builder(views.context).setTitle("Discard this message?")
                     .setNegativeButton("Keep writing", null)
-                    .setPositiveButton("Discard") { _, _ -> hideKeyboard(); returnTo() }
+                    .setPositiveButton("Discard") { _, _ -> discard() }
                     .show()
             }
         }
@@ -535,13 +628,22 @@ internal class MainActivity : Activity() {
                     .setNegativeButton("Keep writing", null)
                     .setPositiveButton("Send") { _, _ ->
                         hideKeyboard()
-                        send(account.id, outgoing, returnTo)
+                        send(account.id, outgoing, ::leave)
                     }.show()
             }
         })
     }
 
     private fun send(accountId: String, message: OutgoingMessage, returnTo: () -> Unit) {
+        val key = checkNotNull(draftKey)
+        val draft = checkNotNull(captureDraft).invoke()
+        try {
+            draft.save(app.secretStore, key)
+            lastSaved = draft
+        } catch (error: Exception) {
+            reportFailure(error)
+            return
+        }
         submit("Preparing to send…", { queueSend(accountId, message, null) }, { pending ->
             val delay = (pending.deliverAtMs() - System.currentTimeMillis()).coerceIn(0L, 60_000L)
             if (delay == 0L) deliver(pending, returnTo) else offerUndo(pending, delay, returnTo)
@@ -573,16 +675,31 @@ internal class MainActivity : Activity() {
     }
 
     private fun deliver(pending: OutgoingSend, returnTo: () -> Unit) {
+        val key = checkNotNull(draftKey)
+        val snapshot = checkNotNull(captureDraft)
+        val sending = snapshot().copy(checkSent = true)
+        // The worker owns this checkpoint until delivery completes, including across recreation.
+        captureDraft = null
         submit("Sending message…", {
             pending.use { send ->
+                try {
+                    sending.save(app.secretStore, key)
+                } catch (error: Exception) {
+                    send.undo()
+                    throw error
+                }
                 val result = send.deliver()
                 val editable = when (result) {
                     SendOutcome.WaitingForConnection, SendOutcome.SignedOut, is SendOutcome.Refused -> send.undo()
                     else -> false
                 }
-                result to editable
+                val checkpoint = runCatching {
+                    if (editable) sending.copy(checkSent = false).save(app.secretStore, key)
+                    else ComposerDraft.discard(app.secretStore, key)
+                }
+                Triple(result, editable, checkpoint.isSuccess)
             }.also { flush() }
-        }, { (result, editable) ->
+        }, { (result, editable, updatedCheckpoint) ->
             val status = when (result) {
                 SendOutcome.Sent -> "Message sent."
                 SendOutcome.WaitingForConnection -> "Your mail server is offline. Try again when it is reachable."
@@ -595,8 +712,15 @@ internal class MainActivity : Activity() {
                 }
                 SendOutcome.NotWaiting -> "Delivery is unconfirmed. Check Sent before trying again."
             }
-            if (!editable) returnTo()
-            views.report(status)
+            if (editable) {
+                lastSaved = if (updatedCheckpoint) sending.copy(checkSent = false) else sending
+                captureDraft = snapshot
+            } else returnTo()
+            views.report(if (updatedCheckpoint) status else "$status Could not update the local draft.")
+        }, { error ->
+            lastSaved = sending
+            captureDraft = snapshot
+            reportFailure(error)
         })
     }
 
