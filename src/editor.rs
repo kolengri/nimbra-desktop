@@ -175,6 +175,8 @@ pub use nimbra_core::composing::{
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod platform {
     use super::{EditorEvent, Events, page, parse};
+    #[cfg(windows)]
+    use crate::windows_platform::{TRACE_EDITOR, editor_location, trace_editor};
     use wry::dpi::{LogicalPosition, LogicalSize};
     use wry::{DragDropEvent, NewWindowResponse, Rect, WebView};
 
@@ -197,6 +199,19 @@ mod platform {
             let mut context = crate::windows_platform::webview_context()?;
             #[cfg(windows)]
             let builder = crate::windows_platform::webview_builder(&mut context);
+            #[cfg(windows)]
+            let builder = if *TRACE_EDITOR {
+                trace_editor("starting Wry constructor");
+                builder.with_on_page_load_handler(|phase, url| {
+                    let stage = match phase {
+                        wry::PageLoadEvent::Started => "content loading",
+                        wry::PageLoadEvent::Finished => "navigation completed",
+                    };
+                    trace_editor(format_args!("{stage}, location={}", editor_location(&url)));
+                })
+            } else {
+                builder
+            };
             let view = builder
                 .with_html(page(&nonce))
                 .with_incognito(true)
@@ -208,6 +223,10 @@ mod platform {
                 .with_transparent(true)
                 .with_ipc_handler(move |request| {
                     if let Some(event) = parse(request.body()) {
+                        #[cfg(windows)]
+                        if matches!(event, EditorEvent::Ready) {
+                            trace_editor("received Ready IPC");
+                        }
                         let _ = events.unbounded_send(event);
                     }
                 })
@@ -220,12 +239,22 @@ mod platform {
                     DragDropEvent::Enter { paths, .. } => !paths.is_empty(),
                     _ => false,
                 })
-                // Our page arrives as about:blank; nothing may replace it. Links in a
-                // message being written are not followed.
-                .with_navigation_handler(|link| link == "about:blank")
+                .with_navigation_handler(|link| {
+                    let allowed = link == "about:blank";
+                    #[cfg(windows)]
+                    trace_editor(format_args!(
+                        "navigation to {}, allowed={allowed}",
+                        editor_location(&link)
+                    ));
+                    allowed
+                })
                 .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
-                .build_as_child(window)
-                .ok()?;
+                .build_as_child(window);
+            #[cfg(windows)]
+            let view = view.inspect_err(|error| {
+                trace_editor(format_args!("Wry constructor failed: {error}"));
+            });
+            let view = view.ok()?;
             #[cfg(target_os = "macos")]
             {
                 use wry::WebViewExtMacOS as _;
@@ -313,7 +342,12 @@ mod platform {
         }
 
         pub fn set_visible(&self, visible: bool) {
-            let _ = self.view.set_visible(visible);
+            let _result = self.view.set_visible(visible);
+            #[cfg(windows)]
+            if visible && *TRACE_EDITOR {
+                static FIRST_SHOW: std::sync::Once = std::sync::Once::new();
+                FIRST_SHOW.call_once(|| trace_editor(format_args!("first show: {_result:?}")));
+            }
         }
 
         /// See-through (`false`) or not: the view stays on screen and keeps running (a
@@ -400,18 +434,33 @@ impl Request {
         cx: &gpui::App,
     ) -> std::task::Poll<Option<Rc<EditorView>>> {
         let request = pending.get_or_insert_with(|| {
+            #[cfg(windows)]
+            crate::windows_platform::trace_editor("queued construction");
             Self(crate::native_child::build(
                 window,
                 cx,
                 |parent| EditorView::new(parent).map(Rc::new),
                 #[cfg(windows)]
-                |editor, hwnd| crate::native_child::attach(&editor.view, hwnd),
+                |editor, hwnd| {
+                    let attached = crate::native_child::attach(&editor.view, hwnd);
+                    crate::windows_platform::trace_editor(format_args!(
+                        "attach to HWND={hwnd}: {}",
+                        attached.is_some()
+                    ));
+                    attached
+                },
             ))
         });
         if request.0.pending() {
             return std::task::Poll::Pending;
         }
         let request = pending.take().unwrap();
+        #[cfg(windows)]
+        crate::windows_platform::trace_editor(if request.0.get().is_some() {
+            "GPUI adopted the editor"
+        } else {
+            "construction request returned no editor"
+        });
         std::task::Poll::Ready(request.0.get().cloned())
     }
 }

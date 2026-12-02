@@ -6,7 +6,33 @@ use anyhow::{Context as _, Result};
 use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
 use windows::core::{HSTRING, w};
 
+pub static TRACE_EDITOR: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| std::env::var_os("NIMBRA_TRACE_EDITOR").is_some());
+
+pub fn trace_editor(stage: impl std::fmt::Display) {
+    if *TRACE_EDITOR {
+        eprintln!("Windows editor: {stage}");
+    }
+}
+
+// A data URL can contain the entire document. Only these labels belong in the smoke log.
+pub fn editor_location(url: &str) -> &'static str {
+    if url == "about:blank" {
+        "about:blank"
+    } else if url.starts_with("data:") {
+        "data"
+    } else {
+        "other"
+    }
+}
+
 pub fn initialize() -> Result<()> {
+    if *TRACE_EDITOR {
+        match wry::webview_version() {
+            Ok(version) => trace_editor(format_args!("WebView2 runtime {version}")),
+            Err(error) => trace_editor(format_args!("WebView2 runtime lookup failed: {error}")),
+        }
+    }
     let local = dirs::data_local_dir().context("Windows could not locate Local AppData")?;
     set_paths(&local.join("Nimbra"))
 }

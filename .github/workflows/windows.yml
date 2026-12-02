@@ -47,6 +47,7 @@ jobs:
         env:
           NIMBRA_DEMO: '1'
           NIMBRA_SCREEN: compose
+          NIMBRA_TRACE_EDITOR: '1'
           RUST_BACKTRACE: '1'
         run: |
           $exe = 'target/x86_64-pc-windows-msvc/release/nimbra.exe'
@@ -60,13 +61,31 @@ jobs:
           private static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string title);
           [DllImport("user32.dll")]
           private static extern bool IsWindowVisible(IntPtr hwnd);
-          public static bool HasVisibleWebView(IntPtr parent) {
+          [DllImport("user32.dll")]
+          private static extern bool IsWindowEnabled(IntPtr hwnd);
+          [DllImport("user32.dll")]
+          private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+          [DllImport("user32.dll", EntryPoint = "PostMessageW")]
+          private static extern bool PostMessage(IntPtr hwnd, uint message, UIntPtr wParam, IntPtr lParam);
+          public static IntPtr DemoWindow(uint pid) {
+            IntPtr hwnd = IntPtr.Zero;
+            while ((hwnd = FindWindowEx(IntPtr.Zero, hwnd, "Zed::Window", "Nimbra")) != IntPtr.Zero) {
+              GetWindowThreadProcessId(hwnd, out uint owner);
+              if (owner == pid && IsWindowVisible(hwnd)) return hwnd;
+            }
+            return IntPtr.Zero;
+          }
+          public static bool HasWebView(IntPtr parent, bool visibleOnly) {
             if (parent == IntPtr.Zero) return false;
             IntPtr child = IntPtr.Zero;
             while ((child = FindWindowEx(parent, child, "WRY_WEBVIEW", null)) != IntPtr.Zero) {
-              if (IsWindowVisible(child)) return true;
+              if (!visibleOnly || IsWindowVisible(child)) return true;
             }
             return false;
+          }
+          public static bool CloseDemoWindow(IntPtr hwnd, uint pid) {
+            return hwnd != IntPtr.Zero && hwnd == DemoWindow(pid) && IsWindowEnabled(hwnd) &&
+              PostMessage(hwnd, 0x0010 /* WM_CLOSE */, UIntPtr.Zero, IntPtr.Zero);
           }
           '@
           $app = Start-Process $exe -PassThru -RedirectStandardError "$env:RUNNER_TEMP/nimbra-stderr.log"
@@ -76,15 +95,21 @@ jobs:
               Start-Sleep -Milliseconds 250
               $app.Refresh()
               if ($app.HasExited) { throw "Nimbra exited during startup ($($app.ExitCode))." }
-              $ready = [Smoke.Window]::HasVisibleWebView($app.MainWindowHandle)
+              $window = [Smoke.Window]::DemoWindow($app.Id)
+              $ready = [Smoke.Window]::HasWebView($window, $true)
             } until ($ready -or (Get-Date) -ge $deadline)
-            if (-not $ready) { throw 'The demo window did not show a WebView2 child.' }
+            if (-not $ready) {
+              $child = [Smoke.Window]::HasWebView($window, $false)
+              throw "No visible WebView2 child. Demo HWND=$window, .NET HWND=$($app.MainWindowHandle), direct Wry child present=$child."
+            }
+            Write-Host "Visible direct Wry child on demo HWND=$window, .NET HWND=$($app.MainWindowHandle)."
             Start-Sleep -Seconds 2
             $app.Refresh()
             if ($app.HasExited) { throw "Nimbra exited before close ($($app.ExitCode))." }
-            if (-not $app.CloseMainWindow() -or -not $app.WaitForExit(15000) -or $app.ExitCode -ne 0) {
+            if (-not [Smoke.Window]::CloseDemoWindow($window, $app.Id) -or -not $app.WaitForExit(15000) -or $app.ExitCode -ne 0) {
               throw 'Nimbra did not close cleanly.'
             }
+            Get-Content "$env:RUNNER_TEMP/nimbra-stderr.log" | Where-Object { $_ -like 'Windows editor: *' }
           } finally {
             if (-not $app.HasExited) { $app.Kill() }
           }
