@@ -10,8 +10,11 @@ text color's luminance, so light text on a dark background gets the weight it ha
 The user's AppleFontSmoothing = 0 turns it off. Glyph raster bounds grow by 1 px on each side so
 the heavier strokes are not clipped. Issue: nimbra-mail/desktop#14.
 
-Remove this patch, scripts/gpui-patch.sh and the [patch.crates-io] entry once a gpui release
-includes the change.
+The Windows outer message loop can construct native children between dispatches. A nested
+WebView2 message pump can then deliver normal GPUI events without re-entering an AppCell borrow.
+The outer loop also remembers a quit request consumed by a nested pump.
+
+Retire each change when the pinned GPUI includes equivalent behavior.
 
 To change the patch: run sync, edit third_party/gpui, then scripts/gpui-patch.sh write.
 
@@ -198,3 +201,89 @@ index 6d74a0e11f7a7ecde003f48b084f4720bd03230e..a511ba61c7969b8f0fa29ed3e520425e
          };
  
          let raster_bounds = self.text_system().raster_bounds(&params)?;
+diff --git a/third_party/gpui/src/platform/windows/platform.rs b/third_party/gpui/src/platform/windows/platform.rs
+--- a/third_party/gpui/src/platform/windows/platform.rs
++++ b/third_party/gpui/src/platform/windows/platform.rs
+@@ -27,6 +27,36 @@
+ };
+ 
+ use crate::*;
++
++thread_local! {
++    static BETWEEN_MESSAGES: RefCell<std::collections::VecDeque<Box<dyn FnOnce()>>> =
++        const { RefCell::new(std::collections::VecDeque::new()) };
++    static QUIT_REQUESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++}
++
++impl Window {
++    /// Runs on the UI thread after the current GPUI dispatch returns. Unlike a foreground
++    /// task, this work cannot be started recursively by a native modal message pump.
++    pub fn after_windows_dispatch(&self, work: impl FnOnce() + 'static) {
++        BETWEEN_MESSAGES.with_borrow_mut(|tasks| tasks.push_back(Box::new(work)));
++        // Wake GetMessage if the caller is handling a synchronous (sent) window message.
++        unsafe {
++            PostMessageW(
++                Some(self.platform_window.get_raw_handle()),
++                WM_NULL,
++                WPARAM(0),
++                LPARAM(0),
++            )
++        }
++        .log_err();
++    }
++}
++
++fn request_quit() {
++    // A native modal loop can consume WM_QUIT before GPUI gets control back.
++    QUIT_REQUESTED.set(true);
++    unsafe { PostQuitMessage(0) };
++}
+ 
+ pub(crate) struct WindowsPlatform {
+     inner: Rc<WindowsPlatformInner>,
+@@ -311,11 +341,26 @@
+ 
+         let mut msg = MSG::default();
+         unsafe {
+-            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
++            loop {
++                if QUIT_REQUESTED.get() {
++                    // WM_QUIT may already have been consumed by a modal pump. Let this
++                    // loop receive it too, including when a native child was being built.
++                    PostQuitMessage(0);
++                } else if let Some(work) =
++                    BETWEEN_MESSAGES.with_borrow_mut(|tasks| tasks.pop_front())
++                {
++                    work();
++                    continue;
++                }
++                if GetMessageW(&mut msg, None, 0, 0).0 <= 0 {
++                    break;
++                }
+                 DispatchMessageW(&msg);
+             }
+         }
+ 
++        QUIT_REQUESTED.set(false);
++        drop(BETWEEN_MESSAGES.with_borrow_mut(std::mem::take));
+         if let Some(ref mut callback) = self.inner.state.borrow_mut().callbacks.quit {
+             callback();
+         }
+@@ -323,7 +368,7 @@
+ 
+     fn quit(&self) {
+         self.foreground_executor()
+-            .spawn(async { unsafe { PostQuitMessage(0) } })
++            .spawn(async { request_quit() })
+             .detach();
+     }
+ 
+@@ -717,7 +762,7 @@
+         match message {
+             WM_GPUI_CLOSE_ONE_WINDOW => {
+                 if self.close_one_window(HWND(lparam.0 as _)) {
+-                    unsafe { PostQuitMessage(0) };
++                    request_quit();
+                 }
+                 Some(0)
+             }

@@ -520,6 +520,7 @@ pub struct Nimbra {
     /// Changes to other mailboxes than the one on screen, until they list them (`pending`).
     pending: crate::pending::Pending,
     /// The formatted message editor (a web view), made the first time it is needed.
+    editor_request: Option<crate::editor::Request>,
     editor: Option<std::rc::Rc<crate::editor::EditorView>>,
     /// No editor on this system: composers use the plain line fields.
     editor_failed: bool,
@@ -935,7 +936,7 @@ pub struct Nimbra {
     /// The open thread's emails in their own formatting, one web view per open message.
     mail_views: crate::mail_views::MailViews,
     /// The hidden web view that print jobs are laid out in, always light.
-    print_view: Option<HtmlView>,
+    print_view: Option<crate::native_child::Child<std::rc::Rc<HtmlView>>>,
     /// The thread the original view last showed, so another starts with its own images
     /// setting.
     html_shown: Option<String>,
@@ -1313,6 +1314,7 @@ impl Nimbra {
             new_label: None,
             _new_label_subscription: None,
             move_targets: Vec::new(),
+            editor_request: None,
             editor: None,
             editor_failed: false,
             editor_ready: false,
@@ -3211,7 +3213,7 @@ impl Nimbra {
         }
         self.last_frame = Some(now);
         self.roll_day(cx);
-        self.sync_html_view(window);
+        self.sync_html_view(window, cx);
         if !composing_elsewhere {
             self.sync_editor(window, cx);
         }

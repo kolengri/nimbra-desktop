@@ -150,6 +150,7 @@ pub(super) struct SettingsWindow {
     confirm_delete: Option<(String, String)>,
     /// The formatted text and HTML editor: the composer's (a web view), a second one, made
     /// the first time it is needed.
+    sig_editor_request: Option<crate::editor::Request>,
     sig_editor: Option<std::rc::Rc<crate::editor::EditorView>>,
     sig_editor_failed: bool,
     sig_editor_ready: bool,
@@ -282,6 +283,7 @@ impl SettingsWindow {
             sig_name_for: None,
             sig_source: None,
             confirm_delete: None,
+            sig_editor_request: None,
             sig_editor: None,
             sig_editor_failed: false,
             sig_editor_ready: false,
@@ -2904,6 +2906,7 @@ impl SettingsWindow {
     /// Creates, fills, shows or hides the signature editor to match what is picked.
     fn sync_signature_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(wanted) = self.sig_editor_wanted(cx) else {
+            self.sig_editor_request = None;
             if std::mem::take(&mut self.sig_shown)
                 && let Some(editor) = &self.sig_editor
             {
@@ -2913,12 +2916,12 @@ impl SettingsWindow {
             return;
         };
         if self.sig_editor.is_none() && !self.sig_editor_failed {
-            let (events, mut incoming) = futures::channel::mpsc::unbounded();
-            match crate::editor::EditorView::new(window, events) {
-                Some(view) => {
-                    self.sig_editor = Some(std::rc::Rc::new(view));
+            match crate::editor::Request::poll(&mut self.sig_editor_request, window, cx) {
+                std::task::Poll::Pending => return,
+                std::task::Poll::Ready(Some(view)) => {
+                    let incoming = view.events.clone();
+                    self.sig_editor = Some(view);
                     cx.spawn(async move |this, cx| {
-                        use futures::StreamExt as _;
                         while let Some(event) = incoming.next().await {
                             if this
                                 .update(cx, |this, cx| this.signature_editor_event(event, cx))
@@ -2930,7 +2933,7 @@ impl SettingsWindow {
                     })
                     .detach();
                 }
-                None => self.sig_editor_failed = true,
+                std::task::Poll::Ready(None) => self.sig_editor_failed = true,
             }
         }
         let Some(editor) = self.sig_editor.clone() else {

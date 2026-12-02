@@ -388,6 +388,7 @@ impl Render for MessageWindow {
             !full_reply,
             cover,
             window,
+            cx,
         ) {
             self.original = false;
             self.mail_views.clear();

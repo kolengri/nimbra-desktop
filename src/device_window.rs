@@ -256,7 +256,7 @@ fn stored(request: Request) -> anyhow::Result<Value> {
 struct DeviceWindow {
     background: bool,
     open_after_sync: bool,
-    view: Option<WebView>,
+    view: crate::native_child::Child<WebView>,
     provider_intent: Option<Provider>,
     provider_session: Option<Identity>,
     return_number: u64,
@@ -278,47 +278,46 @@ impl DeviceWindow {
         cx: &mut Context<Self>,
     ) -> Self {
         let (send, mut receive) = mpsc::channel::<Message>(64);
-        #[cfg(target_os = "macos")]
-        let builder = wry::WebViewBuilder::new();
-        #[cfg(windows)]
-        let mut context = match crate::windows_platform::webview_context() {
-            Some(context) => context,
-            None => {
-                return Self {
-                    view: None,
-                    background,
-                    open_after_sync: false,
-                    provider_intent,
-                    provider_session: None,
-                    return_number: 0,
-                    provider_return: None,
-                };
-            }
-        };
-        #[cfg(windows)]
-        let builder = crate::windows_platform::webview_builder(&mut context);
         let window_handle = window.window_handle();
-        let builder = if background {
-            builder.with_initialization_script("window.nimbraBackground = true;")
-        } else {
-            builder
-        };
-        let view = builder
-            .with_html(PAGE)
-            .with_incognito(true)
-            .with_devtools(false)
-            .with_navigation_handler(|url| url == "about:blank")
-            .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
-            .with_ipc_handler(move |request| {
-                let body = request.body();
-                if body.len() <= 65536
-                    && let Ok(message) = serde_json::from_str(body)
-                {
-                    let _ = send.clone().try_send(message);
-                }
-            })
-            .build_as_child(window)
-            .ok();
+        #[cfg(windows)]
+        let (attached, start_page) = oneshot::channel();
+        let view = crate::native_child::build(
+            window,
+            cx,
+            move |parent| {
+                #[cfg(target_os = "macos")]
+                let builder = wry::WebViewBuilder::new().with_html(PAGE);
+                #[cfg(windows)]
+                let mut context = crate::windows_platform::webview_context()?;
+                #[cfg(windows)]
+                let builder = crate::windows_platform::webview_builder(&mut context);
+                let builder = if background {
+                    builder.with_initialization_script("window.nimbraBackground = true;")
+                } else {
+                    builder
+                };
+                builder
+                    .with_incognito(true)
+                    .with_devtools(false)
+                    .with_navigation_handler(|url| url == "about:blank")
+                    .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
+                    .with_ipc_handler(move |request| {
+                        let body = request.body();
+                        if body.len() <= 65536
+                            && let Ok(message) = serde_json::from_str(body)
+                        {
+                            let _ = send.clone().try_send(message);
+                        }
+                    })
+                    .build_as_child(parent)
+                    .ok()
+            },
+            #[cfg(windows)]
+            move |view, hwnd| {
+                crate::native_child::attach(view, hwnd)?;
+                attached.send(()).ok()
+            },
+        );
         if background {
             let owner = owner.clone();
             cx.spawn_in(window, async move |this, cx| {
@@ -332,7 +331,33 @@ impl DeviceWindow {
             .detach();
         }
         cx.spawn(async move |this, cx| {
+            // Start the trusted page on the next foreground turn, through its installed
+            // handle. This also starts a hidden workspace without waiting for a render.
+            #[cfg(windows)]
+            {
+                if start_page.await.is_err() {
+                    return;
+                }
+                let started = this.update(cx, |this: &mut DeviceWindow, cx| {
+                    if this
+                        .view
+                        .get()
+                        .is_some_and(|view| view.load_html(PAGE).is_ok())
+                    {
+                        return true;
+                    }
+                    this.view = crate::native_child::Child::ready(None);
+                    cx.notify();
+                    false
+                });
+                if !started.unwrap_or(false) {
+                    return;
+                }
+            }
             while let Some(Message { id, request }) = receive.next().await {
+                if this.upgrade().is_none() {
+                    break;
+                }
                 if matches!(request, Request::BackgroundDone) && background {
                     let _ = window_handle.update(cx, |root, window, cx| {
                         if let Ok(view) = root.downcast::<DeviceWindow>() {
@@ -499,7 +524,7 @@ impl DeviceWindow {
                 };
                 if this
                     .update(cx, |this, _| {
-                        if let Some(view) = &this.view {
+                        if let Some(view) = this.view.get() {
                             let ok = result.is_ok();
                             let value = result.unwrap_or_else(Value::String);
                             let _ = view
@@ -543,7 +568,7 @@ impl DeviceWindow {
         window: gpui::AnyWindowHandle,
         cx: &mut Context<Self>,
     ) -> Result<Value, String> {
-        if self.background || self.view.is_none() || self.provider_session.is_none() {
+        if self.background || self.view.get().is_none() || self.provider_session.is_none() {
             return Err("Open the workspace and sign in before connecting a provider.".to_owned());
         }
         self.provider_return = None;
@@ -620,7 +645,7 @@ impl DeviceWindow {
     }
 
     fn provider_event(&self, event: &'static str) {
-        if let Some(view) = &self.view {
+        if let Some(view) = self.view.get() {
             let _ = view.evaluate_script(&format!("window.dispatchEvent(new Event('{event}'))"));
         }
     }
@@ -641,7 +666,7 @@ impl DeviceWindow {
 
 impl Render for DeviceWindow {
     fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        if let Some(view) = &self.view {
+        if let Some(view) = self.view.get() {
             let bounds = window.viewport_size();
             let _ = view.set_bounds(Rect {
                 position: LogicalPosition::new(0., 0.).into(),
@@ -651,6 +676,8 @@ impl Render for DeviceWindow {
                 )
                 .into(),
             });
+            div()
+        } else if self.view.pending() {
             div()
         } else {
             div().child("The device workspace requires a system web view.")

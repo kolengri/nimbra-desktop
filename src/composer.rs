@@ -776,7 +776,8 @@ impl Nimbra {
         };
         // The composer moved to another window: the editor is made again there (its content
         // is kept in the composer and loaded once the new one is ready).
-        if self.editor.is_some() && self.editor_window != Some(window.window_handle()) {
+        if self.editor_window != Some(window.window_handle()) {
+            self.editor_request = None;
             if let Some(editor) = self.editor.take() {
                 // It may still have the keyboard of the window it leaves (a native view):
                 // given back there, or typing in that window's own fields goes nowhere.
@@ -791,18 +792,30 @@ impl Nimbra {
         }
         if self.editor.is_none() && !self.editor_failed {
             self.editor_window = Some(window.window_handle());
-            let (events, mut incoming) = futures::channel::mpsc::unbounded();
+
             // Its events are its window's composer's (`desk.rs`).
             let desk = self.desk_at;
-            match crate::editor::EditorView::new(window, events) {
-                Some(view) => {
-                    self.editor = Some(std::rc::Rc::new(view));
+            match crate::editor::Request::poll(&mut self.editor_request, window, cx) {
+                std::task::Poll::Pending => return,
+                std::task::Poll::Ready(Some(view)) => {
+                    let incoming = view.events.clone();
+                    let source = std::rc::Rc::downgrade(&view);
+                    self.editor = Some(view);
                     cx.spawn(async move |this, cx| {
-                        use futures::StreamExt as _;
                         while let Some(event) = incoming.next().await {
+                            let Some(source) = source.upgrade() else {
+                                break;
+                            };
                             if this
                                 .update(cx, |this, cx| {
-                                    this.on_desk(desk, cx, |this, cx| this.editor_event(event, cx))
+                                    if this
+                                        .editor_at(desk)
+                                        .is_some_and(|editor| std::rc::Rc::ptr_eq(editor, &source))
+                                    {
+                                        this.on_desk(desk, cx, |this, cx| {
+                                            this.editor_event(event, cx)
+                                        });
+                                    }
                                 })
                                 .is_err()
                             {
@@ -812,7 +825,7 @@ impl Nimbra {
                     })
                     .detach();
                 }
-                None => self.editor_failed = true,
+                std::task::Poll::Ready(None) => self.editor_failed = true,
             }
         }
         let Some(editor) = self.editor.clone().filter(|_| !self.editor_failed) else {
@@ -907,7 +920,11 @@ impl Nimbra {
         editor.set_visible(true);
     }
 
-    fn editor_event(&mut self, event: crate::editor::EditorEvent, cx: &mut Context<Self>) {
+    pub(super) fn editor_event(
+        &mut self,
+        event: crate::editor::EditorEvent,
+        cx: &mut Context<Self>,
+    ) {
         use crate::editor::EditorEvent;
         match event {
             EditorEvent::Ready => {
@@ -1225,6 +1242,7 @@ impl Nimbra {
             return;
         }
         self.compose_ask = false;
+        self.editor_request = None;
         if let Some(editor) = &self.editor {
             editor.set_visible(false);
             editor.blur();
@@ -1295,7 +1313,7 @@ impl Nimbra {
                     n.on_serial(serial, cx, |n, cx| {
                         n.compose_host = Some(handle);
                         n.compose_detached = true;
-                        n.move_desk(Some(handle));
+                        n.move_desk(Some(handle), cx);
                         if let Some(composer) = &n.compose {
                             n.pending_focus = Some(composer.to.read(cx).focus_handle(cx));
                         }
@@ -1323,7 +1341,7 @@ impl Nimbra {
         self.compose_home = None;
         self.compose_host = home;
         self.compose_detached = false;
-        self.move_desk(home);
+        self.move_desk(home, cx);
         if let Some(composer) = &mut self.compose {
             composer.full = false;
             composer.position = None;

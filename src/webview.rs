@@ -220,17 +220,23 @@ mod platform {
     }
 
     impl HtmlView {
-        /// Creates the (hidden) web view as a child of the app window, with `loaded` called
-        /// each time a page has loaded (its images too).
-        pub fn with_loaded(window: &gpui::Window, loaded: impl Fn() + 'static) -> Option<Self> {
-            Self::with_events(window, loaded, || {})
-        }
-
-        /// As `with_loaded`, with `ended` called when the process drawing the page has
-        /// gone (macOS ends one under memory pressure or after sleep): the view is blank
-        /// from then on, until a page is loaded in it again.
         pub fn with_events(
             window: &gpui::Window,
+            cx: &gpui::App,
+            loaded: impl Fn() + 'static,
+            ended: impl Fn() + 'static,
+        ) -> crate::native_child::Child<std::rc::Rc<Self>> {
+            crate::native_child::build(
+                window,
+                cx,
+                move |parent| Self::build(parent, loaded, ended).map(std::rc::Rc::new),
+                #[cfg(windows)]
+                |child, hwnd| crate::native_child::attach(&child.view, hwnd),
+            )
+        }
+
+        fn build(
+            window: &crate::native_child::Parent,
             loaded: impl Fn() + 'static,
             ended: impl Fn() + 'static,
         ) -> Option<Self> {
@@ -1328,15 +1334,13 @@ mod platform {
         pub fn copy(&self) -> bool {
             false
         }
-        pub fn with_loaded(_window: &gpui::Window, _loaded: impl Fn() + 'static) -> Option<Self> {
-            None
-        }
         pub fn with_events(
             _window: &gpui::Window,
+            _cx: &gpui::App,
             _loaded: impl Fn() + 'static,
             _ended: impl Fn() + 'static,
-        ) -> Option<Self> {
-            None
+        ) -> crate::native_child::Child<std::rc::Rc<Self>> {
+            crate::native_child::Child::ready(None)
         }
         pub fn place(&self, _full: (f32, f32, f32, f32), _clip: (f32, f32, f32, f32)) {}
         pub fn measure(&self, _answer: impl Fn(f32) + Send + 'static) {}

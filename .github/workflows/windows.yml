@@ -54,6 +54,21 @@ jobs:
           $key = New-Item -Force 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\nimbra.exe'
           New-ItemProperty $key.PSPath -Name DumpFolder -PropertyType ExpandString -Value $dumpDir.FullName -Force | Out-Null
           New-ItemProperty $key.PSPath -Name DumpType -PropertyType DWord -Value 1 -Force | Out-Null
+          # A GPUI window can exist before WebView2 finishes initializing.
+          Add-Type -Namespace Smoke -Name Window -MemberDefinition @'
+          [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+          private static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string title);
+          [DllImport("user32.dll")]
+          private static extern bool IsWindowVisible(IntPtr hwnd);
+          public static bool HasVisibleWebView(IntPtr parent) {
+            if (parent == IntPtr.Zero) return false;
+            IntPtr child = IntPtr.Zero;
+            while ((child = FindWindowEx(parent, child, "WRY_WEBVIEW", null)) != IntPtr.Zero) {
+              if (IsWindowVisible(child)) return true;
+            }
+            return false;
+          }
+          '@
           $app = Start-Process $exe -PassThru -RedirectStandardError "$env:RUNNER_TEMP/nimbra-stderr.log"
           try {
             $deadline = (Get-Date).AddSeconds(30)
@@ -61,8 +76,9 @@ jobs:
               Start-Sleep -Milliseconds 250
               $app.Refresh()
               if ($app.HasExited) { throw "Nimbra exited during startup ($($app.ExitCode))." }
-            } until ($app.MainWindowHandle -ne 0 -or (Get-Date) -ge $deadline)
-            if ($app.MainWindowHandle -eq 0) { throw 'Nimbra did not open a window.' }
+              $ready = [Smoke.Window]::HasVisibleWebView($app.MainWindowHandle)
+            } until ($ready -or (Get-Date) -ge $deadline)
+            if (-not $ready) { throw 'The demo window did not show a WebView2 child.' }
             Start-Sleep -Seconds 2
             $app.Refresh()
             if ($app.HasExited) { throw "Nimbra exited before close ($($app.ExitCode))." }

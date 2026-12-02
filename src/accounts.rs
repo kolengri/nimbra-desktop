@@ -1000,6 +1000,8 @@ impl Nimbra {
         // mailboxes go by position, which is another account's now.
         self.pending.forget_labels();
         self.print_view = None;
+        self.print_pending = None;
+        self.print_waiting = None;
         self.account = "".into();
         self.me_initials = "".into();
         for (view, mails) in every {

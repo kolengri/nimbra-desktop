@@ -215,6 +215,7 @@ const KEEP_LEFT: usize = 10;
 
 /// The web views of the conversation a window shows.
 pub struct MailViews {
+    building: HashMap<String, (u64, crate::native_child::Child<Rc<HtmlView>>)>,
     slots: HashMap<String, Rc<Slot>>,
     /// The slots not wanted now, kept for a return (`KEEP_LEFT`), most recently left first.
     left: std::collections::VecDeque<String>,
@@ -235,6 +236,7 @@ impl MailViews {
         let (tell, events) = unbounded();
         (
             MailViews {
+                building: HashMap::new(),
                 slots: HashMap::new(),
                 left: std::collections::VecDeque::new(),
                 next: 0,
@@ -262,7 +264,10 @@ impl MailViews {
         shown: bool,
         cover: Option<Cover>,
         window: &gpui::Window,
+        cx: &gpui::App,
     ) -> bool {
+        self.building
+            .retain(|key, _| wanted.iter().any(|w| w.key == *key));
         // Left now: hidden, and kept among the last few left; older ones go.
         let mut gone: Vec<String> = self
             .slots
@@ -299,24 +304,34 @@ impl MailViews {
             let slot = match self.slots.get(&key) {
                 Some(slot) => slot.clone(),
                 None => {
-                    let id = self.next;
-                    self.next += 1;
-                    let tell = self.tell.clone();
-                    let (loaded, ended) = (tell.clone(), tell.clone());
-                    let Some(view) = HtmlView::with_events(
-                        window,
-                        move || {
-                            let _ = loaded.unbounded_send(Event::Loaded(id));
-                        },
-                        move || {
-                            let _ = ended.unbounded_send(Event::Ended(id));
-                        },
-                    ) else {
+                    let (id, request) = self.building.entry(key.clone()).or_insert_with(|| {
+                        let id = self.next;
+                        self.next += 1;
+                        let loaded = self.tell.clone();
+                        let ended = self.tell.clone();
+                        let request = HtmlView::with_events(
+                            window,
+                            cx,
+                            move || {
+                                let _ = loaded.unbounded_send(Event::Loaded(id));
+                            },
+                            move || {
+                                let _ = ended.unbounded_send(Event::Ended(id));
+                            },
+                        );
+                        (id, request)
+                    });
+                    if request.pending() {
+                        continue;
+                    }
+                    let Some(view) = request.get().cloned() else {
                         return false;
                     };
+                    let id = *id;
+                    self.building.remove(&key);
                     let slot = Rc::new(Slot {
                         id,
-                        view: Rc::new(view),
+                        view,
                         height: Rc::new(Cell::new(0.)),
                         opening: Cell::new(None),
                         width: Cell::new(0.),
@@ -333,7 +348,7 @@ impl MailViews {
                         column: self.column.clone(),
                         page: Cell::new(None),
                         gave_up: Cell::new(false),
-                        tell,
+                        tell: self.tell.clone(),
                     });
                     self.slots.insert(key, slot.clone());
                     slot
@@ -546,6 +561,7 @@ impl MailViews {
     }
 
     pub fn clear(&mut self) {
+        self.building.clear();
         self.slots.clear();
         self.left.clear();
         self.restarts.clear();

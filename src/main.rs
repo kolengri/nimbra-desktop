@@ -25,6 +25,7 @@ mod mail_views;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 #[path = "../mcp/mod.rs"]
 mod mcp;
+mod native_child;
 mod notify;
 mod pending;
 mod place;

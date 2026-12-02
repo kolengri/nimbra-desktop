@@ -7,7 +7,7 @@
 //! Nothing remote loads, the view can never navigate, and messages back to the app are
 //! checked here before they are used.
 
-use std::path::PathBuf;
+use std::{cell::RefCell, path::PathBuf, rc::Rc};
 
 use futures::channel::mpsc::UnboundedSender;
 use serde::Deserialize;
@@ -174,18 +174,19 @@ pub use nimbra_core::composing::{
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod platform {
-    use super::{EditorEvent, UnboundedSender, page, parse};
+    use super::{EditorEvent, Events, page, parse};
     use wry::dpi::{LogicalPosition, LogicalSize};
     use wry::{DragDropEvent, NewWindowResponse, Rect, WebView};
 
     pub struct EditorView {
-        view: WebView,
+        pub(super) view: WebView,
+        pub events: Events,
     }
 
     impl EditorView {
-        /// Creates the (hidden) editor as a child of the app window. Events from the page
-        /// arrive on `events`.
-        pub fn new(window: &gpui::Window, events: UnboundedSender<EditorEvent>) -> Option<Self> {
+        /// Creates the hidden editor and its event stream.
+        pub(super) fn new(window: &crate::native_child::Parent) -> Option<Self> {
+            let (events, incoming) = Events::channel();
             let mut nonce = [0u8; 18];
             getrandom::getrandom(&mut nonce).ok()?;
             let nonce: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
@@ -234,7 +235,10 @@ mod platform {
                     crate::webkeys::mark_editor(&*webview as *const _ as *mut objc::runtime::Object)
                 };
             }
-            Some(Self { view })
+            Some(Self {
+                view,
+                events: incoming,
+            })
         }
 
         fn call(&self, function: &str, args: &[serde_json::Value]) {
@@ -336,13 +340,15 @@ mod platform {
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 mod platform {
-    use super::{EditorEvent, UnboundedSender};
+    use super::Events;
 
     /// No web view here; the composer keeps its plain-text editor.
-    pub struct EditorView;
+    pub struct EditorView {
+        pub events: Events,
+    }
 
     impl EditorView {
-        pub fn new(_: &gpui::Window, _: UnboundedSender<EditorEvent>) -> Option<Self> {
+        pub fn new(_: &gpui::Window) -> Option<Self> {
             None
         }
         pub fn load(&self, _: u64, _: &str, _: &str, _: bool) {}
@@ -362,9 +368,100 @@ mod platform {
 
 pub use platform::EditorView;
 
+/// The UI thread normally consumes events asynchronously. A desk move drains queued
+/// body changes synchronously before the destination editor reads the composer.
+#[derive(Clone)]
+pub struct Events(Rc<RefCell<futures::channel::mpsc::UnboundedReceiver<EditorEvent>>>);
+
+impl Events {
+    fn channel() -> (UnboundedSender<EditorEvent>, Self) {
+        let (send, receive) = futures::channel::mpsc::unbounded();
+        (send, Self(Rc::new(RefCell::new(receive))))
+    }
+
+    pub async fn next(&self) -> Option<EditorEvent> {
+        use futures::StreamExt as _;
+        std::future::poll_fn(|cx| self.0.borrow_mut().poll_next_unpin(cx)).await
+    }
+
+    pub fn body_before_move(&self, serial: u64) -> impl Iterator<Item = EditorEvent> {
+        std::iter::from_fn(|| self.0.borrow_mut().try_recv().ok()).filter(
+            move |event| matches!(event, EditorEvent::Content {session, ..} if *session == serial),
+        )
+    }
+}
+
+pub struct Request(crate::native_child::Child<Rc<EditorView>>);
+
+impl Request {
+    pub fn poll(
+        pending: &mut Option<Self>,
+        window: &gpui::Window,
+        cx: &gpui::App,
+    ) -> std::task::Poll<Option<Rc<EditorView>>> {
+        let request = pending.get_or_insert_with(|| {
+            Self(crate::native_child::build(
+                window,
+                cx,
+                |parent| EditorView::new(parent).map(Rc::new),
+                #[cfg(windows)]
+                |editor, hwnd| crate::native_child::attach(&editor.view, hwnd),
+            ))
+        });
+        if request.0.pending() {
+            return std::task::Poll::Pending;
+        }
+        let request = pending.take().unwrap();
+        std::task::Poll::Ready(request.0.get().cloned())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn moving_a_desk_applies_queued_body_edits_only_to_its_composer() {
+        let (send, events) = Events::channel();
+        let old_page = events.clone();
+        // The normal receiver is waiting when the page posts. The desk moves before
+        // the foreground executor polls it again.
+        let mut waiting = std::pin::pin!(old_page.next());
+        let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
+        assert!(std::future::Future::poll(waiting.as_mut(), &mut cx).is_pending());
+        for json in [
+            r#"{"t":"change","s":7,"html":"first","text":"first"}"#,
+            r#"{"t":"key","k":"send"}"#,
+            r#"{"t":"change","s":8,"html":"other","text":"other"}"#,
+            r#"{"t":"change","s":7,"html":"<b>final</b>","text":"final"}"#,
+        ] {
+            send.unbounded_send(parse(json).unwrap()).unwrap();
+        }
+        let body: Vec<_> = events
+            .body_before_move(7)
+            .map(|event| {
+                let EditorEvent::Content {
+                    html,
+                    text,
+                    edited: true,
+                    ..
+                } = event
+                else {
+                    panic!("unexpected editor event")
+                };
+                (html, text)
+            })
+            .collect();
+        assert_eq!(
+            body,
+            [
+                ("first".into(), "first".into()),
+                ("<b>final</b>".into(), "final".into())
+            ]
+        );
+        drop(send);
+        assert!(futures::executor::block_on(waiting).is_none());
+    }
 
     #[test]
     fn the_page_only_runs_its_own_script() {

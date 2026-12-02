@@ -462,23 +462,36 @@ impl Nimbra {
     }
 
     /// Creates, loads, shows or hides the web view to match the current state.
-    pub(super) fn sync_html_view(&mut self, window: &mut Window) {
+    pub(super) fn sync_html_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settle_folds();
         self.fold_lead.set(None);
         // A print job has a view of its own, so the email shown does not replace it, and it
         // is light whatever the theme.
-        if let Some(doc) = self.print_pending.take() {
-            if self.print_view.is_none() {
+        if self.print_pending.is_some() {
+            let child = self.print_view.get_or_insert_with(|| {
                 let events = self.print_events.clone();
-                self.print_view = HtmlView::with_loaded(window, move || {
-                    let _ = events.unbounded_send(PrintEvent::Loaded);
-                });
-            }
-            if let Some(view) = &self.print_view {
-                view.set_dark(false, false);
-                // Never shown, but it needs a page's size to lay the document out.
-                view.set_bounds(0., 0., 800., 1000.);
-                view.show_page(&doc);
+                HtmlView::with_events(
+                    window,
+                    cx,
+                    move || {
+                        let _ = events.unbounded_send(PrintEvent::Loaded);
+                    },
+                    || {},
+                )
+            });
+            if !child.pending() {
+                let doc = self.print_pending.take().unwrap();
+                if let Some(view) = child.get() {
+                    view.set_dark(false, false);
+                    // Never shown, but it needs a page's size to lay the document out.
+                    view.set_bounds(0., 0., 800., 1000.);
+                    view.show_page(&doc);
+                    self.print_timeout(self.print_job, cx);
+                } else {
+                    self.print_view = None;
+                    self.print_waiting = None;
+                    self.notice = Some("The print view could not be opened.".into());
+                }
             }
         }
         let Some(mail) = self.mails.get(self.selected).filter(|_| self.original_on()) else {
@@ -540,7 +553,7 @@ impl Nimbra {
         let zoom = crate::webview::zoom_for(self.settings.reader_text);
         if !self
             .mail_views
-            .sync(wanted, look, &account, zoom, shown, cover, window)
+            .sync(wanted, look, &account, zoom, shown, cover, window, cx)
         {
             // No web view on this platform: the native reader.
             self.original = false;
@@ -626,6 +639,9 @@ impl Nimbra {
         self.print_pending = Some(print::document(&page));
         self.print_waiting = Some(job);
         cx.notify();
+    }
+
+    fn print_timeout(&self, job: u64, cx: &mut Context<Self>) {
         // The page says when it has loaded (`print_event`). One that never does (an image
         // that never arrives) is printed as it is after a while.
         cx.spawn(async move |this, cx| {
@@ -633,7 +649,7 @@ impl Nimbra {
             this.update(cx, |this, _| {
                 if this.print_waiting == Some(job) {
                     this.print_waiting = None;
-                    if let Some(view) = &this.print_view {
+                    if let Some(view) = this.print_view.as_ref().and_then(|v| v.get()) {
                         view.print();
                     }
                 }
@@ -704,7 +720,10 @@ impl Nimbra {
     /// What the print view says. Once the page of the job waiting has loaded and given its
     /// emails their shadow roots, the print panel opens.
     pub(super) fn print_event(&mut self, event: PrintEvent, cx: &mut Context<Self>) {
-        let (Some(job), Some(view)) = (self.print_waiting, &self.print_view) else {
+        let (Some(job), Some(view)) = (
+            self.print_waiting,
+            self.print_view.as_ref().and_then(|v| v.get()),
+        ) else {
             return;
         };
         match event {
@@ -731,7 +750,9 @@ impl Nimbra {
                         .timer(Duration::from_millis(600))
                         .await;
                     this.update(cx, |this, _| {
-                        if let Some(view) = &this.print_view {
+                        if this.print_job == job
+                            && let Some(view) = this.print_view.as_ref().and_then(|v| v.get())
+                        {
                             view.print();
                         }
                     })
