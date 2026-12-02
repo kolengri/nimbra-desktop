@@ -31,6 +31,9 @@ jobs:
   check:
     name: Format, lint and test
     runs-on: macos-26-intel
+    env:
+      # Keep the prepared sources in target/mail-oauth outside rust-cache cleanup.
+      CARGO_TARGET_DIR: ${{ github.workspace }}/desktop/target/cargo
     defaults:
       run:
         working-directory: desktop
@@ -72,14 +75,13 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: desktop
+          workspaces: desktop -> target/cargo
+          key: ${{ hashFiles('desktop/mail-oauth/core.patch') }}
       - name: Format
         run: cargo fmt --check
       - name: Lint
         run: cargo clippy --all-targets
       - name: Test device sync
-        env:
-          CARGO_TARGET_DIR: ${{ github.workspace }}/desktop/target
         run: cargo test --manifest-path device-sync/Cargo.toml --locked --features uniffi --lib
       - name: Test
         run: cargo test

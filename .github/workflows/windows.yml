@@ -13,6 +13,9 @@ jobs:
   windows-x64:
     runs-on: windows-2025
     timeout-minutes: 45
+    env:
+      # Keep the prepared sources in target/mail-oauth outside rust-cache cleanup.
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target/cargo
     steps:
       - uses: actions/checkout@v5
       - name: Make the patched GPUI
@@ -33,6 +36,9 @@ jobs:
         with:
           arch: x64
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: . -> target/cargo
+          key: ${{ hashFiles('mail-oauth/core.patch') }}
       - name: Run Windows tests
         run: cargo test --locked --target x86_64-pc-windows-msvc
       - name: Build unsigned MSIX and App Installer feed
@@ -50,7 +56,7 @@ jobs:
           NIMBRA_TRACE_EDITOR: '1'
           RUST_BACKTRACE: '1'
         run: |
-          $exe = 'target/x86_64-pc-windows-msvc/release/nimbra.exe'
+          $exe = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc/release/nimbra.exe'
           $dumpDir = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/nimbra-crash"
           $key = New-Item -Force 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\nimbra.exe'
           New-ItemProperty $key.PSPath -Name DumpFolder -PropertyType ExpandString -Value $dumpDir.FullName -Force | Out-Null
@@ -125,11 +131,12 @@ jobs:
             Where-Object Message -Match 'nimbra\.exe' | Select-Object -ExpandProperty Message
           $dump = Get-ChildItem "$env:RUNNER_TEMP/nimbra-crash" -Filter '*.dmp' | Select-Object -First 1
           if ($dump) {
+            $releaseDir = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc/release'
             $cdb = "${env:ProgramFiles(x86)}\Windows Kits\10\Debuggers\x64\cdb.exe"
             if (Test-Path $cdb) {
-              & $cdb -y 'target/x86_64-pc-windows-msvc/release' -z $dump.FullName -c '.exr -1; .ecxr; k; q'
+              & $cdb -y $releaseDir -z $dump.FullName -c '.exr -1; .ecxr; k; q'
             } elseif (Get-Command lldb -ErrorAction SilentlyContinue) {
-              lldb --batch --core $dump.FullName -o 'thread backtrace all' target/x86_64-pc-windows-msvc/release/nimbra.exe
+              lldb --batch --core $dump.FullName -o 'thread backtrace all' (Join-Path $releaseDir 'nimbra.exe')
             }
           }
       - uses: actions/upload-artifact@v4
