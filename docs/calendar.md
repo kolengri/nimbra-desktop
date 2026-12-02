@@ -18,7 +18,7 @@ Set these values in the Edge Functions environment.
 | Setting | Value |
 | --- | --- |
 | `CALENDAR_ENCRYPTION_KEY` | Deployment-specific random 32-byte key encoded as Base64 or Base64url. Back it up alongside the database. Changing it requires migration of stored ciphertext or reconnection of existing grants. |
-| `CALENDAR_PORTAL_ORIGINS` | Comma-separated exact browser origins. Include `https://nimbra-device.invalid` for the bundled Android portal and the HTTPS host for a hosted portal. Add the literal `null` if a verified embedded WebView sends an opaque origin. |
+| `CALENDAR_PORTAL_ORIGINS` | For the bundled clients, set `https://nimbra-device.invalid,null`. Windows and Android use the HTTPS origin, and macOS uses the literal `null`. Append the exact origin of your hosted portal if you use one. |
 | `CALENDAR_OAUTH_CALLBACK_URL` | Fixed public HTTPS URL ending in `/functions/v1/calendar-oauth`. The function appends the provider path below. |
 | `CALENDAR_GOOGLE_CLIENT_ID`, `CALENDAR_GOOGLE_CLIENT_SECRET` | Google OAuth web client after enabling Calendar API. Register the callback URL with `/google` appended. |
 | `CALENDAR_MICROSOFT_CLIENT_ID`, `CALENDAR_MICROSOFT_CLIENT_SECRET` | Microsoft Entra web app with delegated access. Select work/school and personal accounts to support Microsoft 365 and Outlook.com. Register the callback URL with `/microsoft` appended. |

@@ -212,8 +212,15 @@ mod platform {
             } else {
                 builder
             };
-            let view = builder
+            #[cfg(target_os = "macos")]
+            let builder = builder
                 .with_html(page(&nonce))
+                .with_navigation_handler(|url| url == "about:blank");
+            #[cfg(windows)]
+            let builder = crate::windows_platform::EDITOR
+                .install(builder, page(&nonce).into_bytes().into())
+                .with_url(crate::windows_platform::EDITOR.url);
+            let view = builder
                 .with_incognito(true)
                 .with_devtools(false)
                 .with_visible(false)
@@ -222,6 +229,10 @@ mod platform {
                 // which is the page's colour, instead of a light flash.
                 .with_transparent(true)
                 .with_ipc_handler(move |request| {
+                    #[cfg(windows)]
+                    if request.uri() != crate::windows_platform::EDITOR.url {
+                        return;
+                    }
                     if let Some(event) = parse(request.body()) {
                         #[cfg(windows)]
                         if matches!(event, EditorEvent::Ready) {
@@ -238,15 +249,6 @@ mod platform {
                     }
                     DragDropEvent::Enter { paths, .. } => !paths.is_empty(),
                     _ => false,
-                })
-                .with_navigation_handler(|link| {
-                    let allowed = link == "about:blank";
-                    #[cfg(windows)]
-                    trace_editor(format_args!(
-                        "navigation to {}, allowed={allowed}",
-                        editor_location(&link)
-                    ));
-                    allowed
                 })
                 .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
                 .build_as_child(window);

@@ -12,7 +12,7 @@ Apply the mail migrations to the same Supabase project as the Nimbra profile. Ex
 | `MAIL_OAUTH_CALLBACK_URL` | `https://<project>.supabase.co/functions/v1/mail-oauth` |
 | `MAIL_GOOGLE_CLIENT_ID` and `MAIL_GOOGLE_CLIENT_SECRET` | Google confidential web OAuth app |
 | `MAIL_MICROSOFT_CLIENT_ID` and `MAIL_MICROSOFT_CLIENT_SECRET` | Entra confidential web OAuth app with Outlook account types enabled |
-| `MAIL_OAUTH_PORTAL_ORIGINS` | Comma-separated allowed browser origins, with literal `null` for the bundled WebView |
+| `MAIL_OAUTH_PORTAL_ORIGINS` | For the bundled clients, set `https://nimbra-device.invalid,null`. Windows and Android use the HTTPS origin, and macOS uses the literal `null`. Append the exact origin of your hosted portal if you use one. |
 
 Register the exact `/google` and `/microsoft` suffixes on the respective provider app. Enable the Gmail API and register the `https://www.googleapis.com/auth/gmail.modify` restricted scope plus `openid email profile`. The broker handles ordinary Gmail actions. Permanent deletion stays with the existing direct Google sign-in and its separate consent. Google verification and applicable restricted-scope assessment are production prerequisites. For Microsoft, grant delegated Exchange `IMAP.AccessAsUser.All` and `SMTP.Send`, Graph `User.Read` and `offline_access`. Mail is read and written using the existing Outlook IMAP/SMTP engine. Organizations may require admin consent or block authenticated SMTP.
 

@@ -109,7 +109,11 @@ jobs:
             if (-not [Smoke.Window]::CloseDemoWindow($window, $app.Id) -or -not $app.WaitForExit(15000) -or $app.ExitCode -ne 0) {
               throw 'Nimbra did not close cleanly.'
             }
-            Get-Content "$env:RUNNER_TEMP/nimbra-stderr.log" | Where-Object { $_ -like 'Windows editor: *' }
+            $trace = Get-Content "$env:RUNNER_TEMP/nimbra-stderr.log" | Where-Object { $_ -like 'Windows editor: *' }
+            $trace
+            if ($trace -notcontains 'Windows editor: received Ready IPC') {
+              throw 'The bundled composer did not signal readiness.'
+            }
           } finally {
             if (-not $app.HasExited) { $app.Kill() }
           }

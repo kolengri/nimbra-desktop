@@ -286,11 +286,16 @@ impl DeviceWindow {
             cx,
             move |parent| {
                 #[cfg(target_os = "macos")]
-                let builder = wry::WebViewBuilder::new().with_html(PAGE);
+                let builder = wry::WebViewBuilder::new()
+                    .with_html(PAGE)
+                    .with_navigation_handler(|url| url == "about:blank");
                 #[cfg(windows)]
                 let mut context = crate::windows_platform::webview_context()?;
                 #[cfg(windows)]
-                let builder = crate::windows_platform::webview_builder(&mut context);
+                let builder = crate::windows_platform::WORKSPACE.install(
+                    crate::windows_platform::webview_builder(&mut context),
+                    PAGE.as_bytes().into(),
+                );
                 let builder = if background {
                     builder.with_initialization_script("window.nimbraBackground = true;")
                 } else {
@@ -299,9 +304,12 @@ impl DeviceWindow {
                 builder
                     .with_incognito(true)
                     .with_devtools(false)
-                    .with_navigation_handler(|url| url == "about:blank")
                     .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
                     .with_ipc_handler(move |request| {
+                        #[cfg(windows)]
+                        if request.uri() != crate::windows_platform::WORKSPACE.url {
+                            return;
+                        }
                         let body = request.body();
                         if body.len() <= 65536
                             && let Ok(message) = serde_json::from_str(body)
@@ -339,11 +347,10 @@ impl DeviceWindow {
                     return;
                 }
                 let started = this.update(cx, |this: &mut DeviceWindow, cx| {
-                    if this
-                        .view
-                        .get()
-                        .is_some_and(|view| view.load_html(PAGE).is_ok())
-                    {
+                    if this.view.get().is_some_and(|view| {
+                        view.load_url(crate::windows_platform::WORKSPACE.url)
+                            .is_ok()
+                    }) {
                         return true;
                     }
                     this.view = crate::native_child::Child::ready(None);

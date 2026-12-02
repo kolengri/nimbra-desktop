@@ -17,7 +17,9 @@ pub fn trace_editor(stage: impl std::fmt::Display) {
 
 // A data URL can contain the entire document. Only these labels belong in the smoke log.
 pub fn editor_location(url: &str) -> &'static str {
-    if url == "about:blank" {
+    if url == EDITOR.url {
+        "bundled editor"
+    } else if url == "about:blank" {
         "about:blank"
     } else if url.starts_with("data:") {
         "data"
@@ -60,6 +62,75 @@ pub fn webview_builder(context: &mut wry::WebContext) -> wry::WebViewBuilder<'_>
     wry::WebViewBuilder::new_with_web_context(context).with_additional_browser_args("")
 }
 
+/// WebView2 gives NavigateToString a data: navigation. Each privileged bundled
+/// document uses its own local URL for navigation and IPC.
+#[derive(Clone, Copy)]
+pub struct BundledPage {
+    protocol: &'static str,
+    pub url: &'static str,
+}
+
+pub const EDITOR: BundledPage = BundledPage {
+    protocol: "nimbra-editor",
+    url: "https://nimbra-editor.invalid/",
+};
+pub const WORKSPACE: BundledPage = BundledPage {
+    protocol: "nimbra-device",
+    url: "https://nimbra-device.invalid/",
+};
+
+impl BundledPage {
+    pub fn install<'a>(
+        self,
+        builder: wry::WebViewBuilder<'a>,
+        html: std::borrow::Cow<'static, [u8]>,
+    ) -> wry::WebViewBuilder<'a> {
+        use wry::WebViewBuilderExtWindows as _;
+        builder
+            .with_https_scheme(true)
+            .with_custom_protocol(self.protocol.into(), move |_, request| {
+                self.respond(&request, &html)
+            })
+            .with_navigation_handler(move |url| {
+                let allowed = url == self.url;
+                if self.url == EDITOR.url && *TRACE_EDITOR {
+                    trace_editor(format_args!(
+                        "navigation to {}, allowed={allowed}",
+                        editor_location(&url)
+                    ));
+                }
+                allowed
+            })
+    }
+
+    fn respond(
+        self,
+        request: &wry::http::Request<Vec<u8>>,
+        html: &[u8],
+    ) -> wry::http::Response<std::borrow::Cow<'static, [u8]>> {
+        use wry::http::{Method, Response};
+        let uri = request.uri();
+        let allowed = request.method() == Method::GET
+            && uri.scheme_str() == Some(self.protocol)
+            && uri
+                .authority()
+                .is_some_and(|host| host.as_str() == "invalid")
+            && uri
+                .path_and_query()
+                .is_some_and(|path| path.as_str() == "/");
+        Response::builder()
+            .status(if allowed { 200 } else { 404 })
+            .header("Content-Type", "text/html; charset=utf-8")
+            .header("Cache-Control", "no-store")
+            .body(if allowed {
+                html.to_vec().into()
+            } else {
+                Vec::new().into()
+            })
+            .expect("static response headers")
+    }
+}
+
 /// Completes the core's attachment name rules with Windows file name restrictions.
 pub fn attachment_name(name: &str) -> String {
     let name = name.replace(['<', '>', '"', '|', '?', '*'], "_");
@@ -100,6 +171,39 @@ mod tests {
         servers, settings,
         store::{self, Store},
     };
+
+    #[test]
+    fn bundled_documents_only_serve_their_own_root() {
+        for page in [EDITOR, WORKSPACE] {
+            let resource = format!("{}://invalid/", page.protocol);
+            assert_eq!(page.url, format!("https://{}.invalid/", page.protocol));
+            for (method, url, expected) in [
+                ("GET", resource.clone(), 200),
+                ("POST", resource.clone(), 404),
+                ("GET", format!("{resource}other"), 404),
+                ("GET", format!("{resource}?other"), 404),
+                ("GET", format!("{}://other.invalid/", page.protocol), 404),
+                ("GET", "unregistered://invalid/".to_owned(), 404),
+            ] {
+                let request = wry::http::Request::builder()
+                    .method(method)
+                    .uri(url)
+                    .body(vec![])
+                    .unwrap();
+                let response = page.respond(&request, b"fixture");
+                assert_eq!(response.status(), expected);
+                assert_eq!(
+                    response.body().as_ref(),
+                    if expected == 200 {
+                        &b"fixture"[..]
+                    } else {
+                        &[]
+                    }
+                );
+            }
+        }
+        assert_eq!(WORKSPACE.url, "https://nimbra-device.invalid/");
+    }
 
     #[test]
     fn attachment_names_avoid_devices_and_win32_normalization() {
