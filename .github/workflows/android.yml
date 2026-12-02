@@ -51,7 +51,9 @@ jobs:
           NIMBRA_SUPABASE_PUBLISHABLE_KEY: ${{ vars.NIMBRA_SUPABASE_PUBLISHABLE_KEY }}
         run: |
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
-          android/gradlew -p android :app:lintDebug :app:assembleDebug :app:bundleRelease
+          android/gradlew -p android --stacktrace \
+            '-Dorg.gradle.jvmargs=-Xmx2g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8' \
+            :app:lintDebug :app:assembleDebug :app:bundleRelease
       - uses: actions/upload-artifact@v4
         with:
           name: nimbra-android-debug
