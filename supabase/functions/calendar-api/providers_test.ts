@@ -240,6 +240,65 @@ Deno.test("Graph immutable IDs, UTC times, retry key, and guarded next links", a
   assert(methods.join(",") === "GET,POST,GET,PATCH,GET,DELETE,GET");
 });
 
+Deno.test("Graph all-day dates use the original zones before range filtering", async () => {
+  const live = {
+    id: "day",
+    isAllDay: true,
+    "@odata.etag": quoted,
+    originalStartTimeZone: "W. Europe Standard Time",
+    originalEndTimeZone: "Europe/Berlin",
+    // Both are local midnight on opposite sides of the Berlin DST transition.
+    start: { timeZone: "UTC", dateTime: "2026-03-28T23:00:00.0000000" },
+    end: { timeZone: "UTC", dateTime: "2026-03-29T22:00:00.0000000" },
+  };
+  const provider = cloud(
+    "microsoft",
+    "fake",
+    transport((target) => {
+      const url = new URL(target);
+      const fields = url.searchParams.get("$select")!.split(",");
+      assert(
+        fields.includes("originalStartTimeZone") &&
+          fields.includes("originalEndTimeZone"),
+      );
+      return Response.json(
+        url.pathname.endsWith("/calendarView") ? { value: [live] } : live,
+      );
+    }),
+  );
+  const day = {
+    startDate: "2026-03-29",
+    endDate: "2026-03-30",
+    start: "2026-03-28T23:00:00Z",
+    end: "2026-03-29T22:00:00Z",
+  };
+  const listed = await provider.list("cal", day);
+  assert(listed.warnings.length === 0 && listed.items.length === 1);
+  assert(
+    listed.items[0].start === day.startDate &&
+      listed.items[0].end === day.endDate,
+  );
+  const previous = await provider.list("cal", {
+    ...day,
+    startDate: "2026-03-28",
+    endDate: day.startDate,
+  });
+  assert(previous.items.length === 0);
+  const single = await provider.get("cal", live.id);
+  assert(single.start === day.startDate && single.end === day.endDate);
+
+  live.originalStartTimeZone =
+    live.originalEndTimeZone =
+      "Pacific Standard Time";
+  live.start.dateTime = "2026-03-29T07:00:00";
+  live.end.dateTime = "2026-03-30T07:00:00";
+  assert((await provider.get("cal", live.id)).start === day.startDate);
+  live.start.dateTime = "2026-03-29T00:00:00.0000000";
+  live.end.dateTime = "2026-03-30T00:00:00.0000000";
+  const midnight = await provider.get("cal", live.id);
+  assert(midnight.start === day.startDate && midnight.end === day.endDate);
+});
+
 const base = "https://calendar.example.invalid";
 const calendarId = "/dav/calendars/alice/personal/";
 const resource = calendarId + "example.ics";

@@ -20,6 +20,9 @@ import {
   upstream,
 } from "./core.ts";
 import { digest } from "./secrets.ts";
+import cldrZones from "npm:cldr-core@49.0.0/supplemental/windowsZones.json" with {
+  type: "json",
+};
 
 export const googleBase = "https://www.googleapis.com/calendar/v3/";
 export const graphBase = "https://graph.microsoft.com/v1.0/";
@@ -58,6 +61,8 @@ interface GraphEvent {
   location?: { displayName?: string };
   start: GraphTime;
   end: GraphTime;
+  originalStartTimeZone?: string;
+  originalEndTimeZone?: string;
   isAllDay?: boolean;
   isCancelled?: boolean;
   type?: string;
@@ -115,6 +120,36 @@ function graphTime(value: GraphTime): string {
   );
 }
 
+// Graph accepts Windows and IANA zone names. Territory 001 is CLDR's global mapping.
+const graphZones = new Map(
+  cldrZones.supplemental.windowsZones.mapTimezones
+    .filter(({ mapZone }) => mapZone._territory === "001")
+    .map(({ mapZone }) => [mapZone._other, mapZone._type]),
+);
+const dateFormats = new Map<string, Intl.DateTimeFormat>();
+
+function graphDate(value: GraphTime, originalZone?: string): string {
+  // Graph can also return the all-day boundary directly as a floating midnight.
+  if (/T00:00:00(?:\.0+)?Z?$/.test(value.dateTime)) {
+    return calendarDate(value.dateTime.slice(0, 10));
+  }
+  if (!originalZone) {
+    upstream("Microsoft omitted the original all-day timezone.");
+  }
+  const zone = graphZones.get(originalZone) ?? originalZone;
+  let format = dateFormats.get(zone);
+  if (!format) {
+    format = new Intl.DateTimeFormat("sv-SE", {
+      timeZone: zone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    });
+    dateFormats.set(zone, format);
+  }
+  return calendarDate(format.format(new Date(graphTime(value))));
+}
+
 function graphEvent(event: GraphEvent, header?: string | null): Event {
   const version = etag(event["@odata.etag"] ?? header);
   const allDay = Boolean(event.isAllDay);
@@ -125,10 +160,10 @@ function graphEvent(event: GraphEvent, header?: string | null): Event {
     allDay,
     version,
     start: allDay
-      ? calendarDate(event.start.dateTime.slice(0, 10))
+      ? graphDate(event.start, event.originalStartTimeZone)
       : graphTime(event.start),
     end: allDay
-      ? calendarDate(event.end.dateTime.slice(0, 10))
+      ? graphDate(event.end, event.originalEndTimeZone)
       : graphTime(event.end),
     readOnly: readOnly(
       version,
@@ -200,7 +235,7 @@ export function paddedRange(range: Range): [string, string] {
 }
 
 const graphFields =
-  "id,subject,location,start,end,isAllDay,isCancelled,type,seriesMasterId,isOrganizer,isOnlineMeeting,attendees";
+  "id,subject,location,start,end,originalStartTimeZone,originalEndTimeZone,isAllDay,isCancelled,type,seriesMasterId,isOrganizer,isOnlineMeeting,attendees";
 
 async function paginate<T>(
   start: URL,
