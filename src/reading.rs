@@ -520,7 +520,7 @@ impl Nimbra {
                 wanted.push(crate::mail_views::Wanted {
                     key: crate::mail_views::message_key(
                         &self.original_thread(other),
-                        &other.header.message_id,
+                        other.html_view_id(),
                         0,
                     ),
                     html,
@@ -2217,7 +2217,7 @@ impl Nimbra {
                 .mail_views
                 .slot(&crate::mail_views::message_key(
                     &self.original_thread(m),
-                    &m.header.message_id,
+                    m.html_view_id(),
                     0,
                 ))
                 .is_some_and(|slot| slot.waiting())
@@ -3305,7 +3305,7 @@ impl Nimbra {
     ) -> Div {
         let m = conv.mail;
         let (blocks, message_id) = match index {
-            0 => (self.latest_blocks(m), m.header.message_id.as_str()),
+            0 => (self.latest_blocks(m), m.html_view_id()),
             k => {
                 let e = &m.earlier[k - 1];
                 (&e.blocks[..], e.header.message_id.as_str())

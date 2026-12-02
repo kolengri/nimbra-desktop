@@ -19,7 +19,7 @@ use crate::leaving::{self, End, Leaving, SavedAs, Steps, Underway};
 use crate::mail::{self, View};
 use crate::rich::{self, Block, Kind};
 use crate::scheduled::{self, Outcome, Scheduled};
-use crate::sending::{Job, QueuedMail, Stage};
+use crate::sending::{DeliveryClient, Job, QueuedMail, Stage};
 use crate::theme::{Accent, SERIF, Theme, Tone, c, fade, gradient};
 use crate::toast::{self, Toast};
 use crate::ui::{
@@ -280,6 +280,7 @@ enum Status {
     Loading,
     Ready,
     Failed(SharedString),
+    ReconnectMailbox,
 }
 
 /// Something that needs a yes before it happens.
@@ -583,7 +584,8 @@ pub struct Nimbra {
     broker_session: Option<mail_oauth::BrokerSession>,
     broker_user: Option<String>,
     broker_epoch: u64,
-    broker_grants: HashMap<String, String>,
+    broker_grants: HashMap<String, broker_local::Grant>,
+    delivery_clients: HashMap<String, DeliveryClient>,
     reconnect_direct: Option<String>,
     /// Unread inbox conversations per account (for All inboxes and the Accounts list).
     account_unread: HashMap<String, u32>,
@@ -608,16 +610,14 @@ pub struct Nimbra {
     sending_scheduled: HashSet<String>,
     /// The other accounts' send-later lists, as last read, by the account keeping each.
     scheduled_away: HashMap<String, Vec<Scheduled>>,
-    /// The drafts of the scheduled messages, by (account, draft id), for Scheduled's rows.
-    scheduled_drafts: HashMap<(String, String), mail::Draft>,
-    /// Drafts being fetched for that, or that could not be (not asked again).
-    scheduled_fetching: HashSet<(String, String)>,
+    /// The current owner's preview or outstanding request for each scheduled provider draft.
+    scheduled_drafts: crate::scheduled_box::Previews,
     /// What Scheduled was last drawn from (`scheduled_changed`).
-    waiting_shown: Vec<(String, String, i64)>,
+    waiting_shown: Vec<crate::scheduled_box::Waiting>,
     /// A schedule just cancelled, by the account keeping it: what Undo puts back.
     undo_unscheduled: Option<(String, Scheduled)>,
-    /// The scheduled message Change time's menu is open for: (account, draft id).
-    rescheduling: Option<(String, String)>,
+    /// The schedule whose Change time menu is open.
+    rescheduling: Option<crate::scheduled_box::Waiting>,
     schedule_watch: bool,
     /// The account shown: "" for the first one, else its id (see `mail::is_account_id`).
     account_id: String,
@@ -1334,6 +1334,7 @@ impl Nimbra {
             broker_user: None,
             broker_epoch: 0,
             broker_grants: HashMap::new(),
+            delivery_clients: HashMap::new(),
             reconnect_direct: None,
             account_unread: HashMap::new(),
             every_labels: Vec::new(),
@@ -1367,8 +1368,7 @@ impl Nimbra {
             scheduled: Vec::new(),
             sending_scheduled: HashSet::new(),
             scheduled_away: HashMap::new(),
-            scheduled_drafts: HashMap::new(),
-            scheduled_fetching: HashSet::new(),
+            scheduled_drafts: Default::default(),
             waiting_shown: Vec::new(),
             undo_unscheduled: None,
             rescheduling: None,
@@ -2446,6 +2446,20 @@ impl Nimbra {
     }
 
     fn fail(&mut self, error: anyhow::Error, cx: &mut Context<Self>) {
+        if let Some(denial) = accounts::broker_denial(
+            &error,
+            &self.account_id,
+            &self.broker_grants,
+            &self.broker_accounts,
+        ) {
+            if denial != accounts::BrokerDenial::Retired {
+                let reason = SharedString::from("Reconnect this mailbox in the Nimbra workspace.");
+                denial.update_status(&mut self.status);
+                self.notice = Some(reason);
+                cx.notify();
+            }
+            return;
+        }
         // Offline is a state, not an error: keep showing what is here, and catch up later.
         if error.is::<mail::Offline>() {
             if self.mails.is_empty() && !matches!(self.status, Status::Ready) {
@@ -2943,6 +2957,11 @@ impl Nimbra {
                 "Finish signing in in your browser, then come back here.".into(),
                 None,
             ),
+            Status::ReconnectMailbox => (
+                "Mailbox disconnected",
+                "Open your Nimbra workspace to reconnect this mailbox.".into(),
+                Some("Account and calendars"),
+            ),
             Status::Failed(reason) => ("Something went wrong", reason.clone(), Some("Try again")),
             _ if self.waiting_for_keychain() => {
                 ("Waiting for the Keychain", KEYCHAIN_WAITING.into(), None)
@@ -2983,7 +3002,13 @@ impl Nimbra {
                         .id("status-action")
                         .press_soft()
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if workspace_welcome {
+                            if this.status == Status::ReconnectMailbox {
+                                #[cfg(any(target_os = "macos", windows))]
+                                {
+                                    let owner = cx.entity();
+                                    cx.defer(move |cx| device_window::open(owner, cx));
+                                }
+                            } else if workspace_welcome {
                                 this.continue_with_google(cx);
                             } else if matches!(this.status, Status::Failed(_)) {
                                 this.try_again(cx);

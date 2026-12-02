@@ -31,7 +31,6 @@ pub(super) async fn sync_broker(
                     n.reconnect_direct = None;
                 }
                 n.apply_broker_mailboxes(None, None, Vec::new(), cx)?;
-                n.broker_user = None;
             }
             anyhow::Ok((n.broker_session.clone(), n.broker_epoch))
         })
@@ -55,14 +54,13 @@ pub(super) async fn sync_broker(
     let expected = user.clone();
     let mailboxes = cx
         .background_executor()
-        .spawn(async move { request.list_for_user(&expected) })
+        .spawn(async move { request.read_for_user(&expected) })
         .await
         .map_err(|error| error.to_string())?;
     owner
         .update(cx, |n, cx| {
             anyhow::ensure!(n.broker_epoch == epoch, "The Nimbra session changed.");
-            n.apply_broker_mailboxes(Some(&user), Some(session), mailboxes, cx)?;
-            n.broker_user = Some(user);
+            n.apply_broker_mailboxes(Some(&user), Some(session), mailboxes.activate()?, cx)?;
             anyhow::Ok(n.broker_accounts.len())
         })
         .map_err(closed)?
@@ -86,6 +84,22 @@ impl Nimbra {
             .as_ref()
             .zip(session.as_ref())
             .is_some_and(|(old, new)| old.same_session(new));
+        let same_scope = same_session && self.broker_user.as_deref() == user;
+        let prior = same_scope.then_some(&self.broker_grants);
+        // A per-device reconnect request names a native row. Resolve ambiguous
+        // provider lists before writing any grant-specific opt-in markers.
+        let mut addresses = HashSet::new();
+        for mailbox in &mailboxes {
+            if !addresses.insert((&mailbox.provider, mailbox.email.to_ascii_lowercase()))
+                && self
+                    .settings
+                    .accounts
+                    .iter()
+                    .any(|row| broker_local::matches_direct(row, mailbox))
+            {
+                anyhow::bail!("Multiple workspace grants match the same local mailbox.");
+            }
+        }
         let mut next = HashMap::new();
         let mut restored = Vec::new();
         let mut grants = HashMap::new();
@@ -110,13 +124,20 @@ impl Nimbra {
                     _ => false,
                 },
                 self.reconnect_direct.as_deref(),
+                prior,
             )?
             else {
                 continue;
             };
             anyhow::ensure!(
                 grants
-                    .insert(account.id.clone(), mailbox.id.clone())
+                    .insert(
+                        account.id.clone(),
+                        broker_local::Grant {
+                            mailbox: mailbox.clone(),
+                            kind
+                        }
+                    )
                     .is_none(),
                 "Duplicate linked mailbox id."
             );
@@ -124,16 +145,10 @@ impl Nimbra {
                 continue;
             }
             reconnected |= self.reconnect_direct.as_ref() == Some(&account.id);
-            let client = session.connection(mailbox, &account.id)?;
-            let client = if same_session && self.broker_grants.get(&account.id) == Some(&mailbox.id)
-            {
-                self.broker_accounts
-                    .get(&account.id)
-                    .cloned()
-                    .unwrap_or(client)
-            } else {
-                client
-            };
+            let existing = prior
+                .and_then(|p| p.get(&account.id))
+                .zip(self.broker_accounts.get(&account.id));
+            let client = broker_client(session, mailbox, &account.id, existing)?;
             next.insert(account.id.clone(), client);
             if kind == broker_local::Connection::Restored {
                 restored.push(account);
@@ -149,6 +164,29 @@ impl Nimbra {
             .filter(|id| !next.contains_key(*id))
             .cloned()
             .collect();
+        if let Some(prior) = prior {
+            broker_local::retain_reconnected(prior, &mut grants, &self.settings.accounts);
+        }
+        let direct_survives = |id: &str| {
+            same_scope
+                && self
+                    .settings
+                    .accounts
+                    .iter()
+                    .any(|row| row.id == id && !broker::is_linked(row))
+        };
+        let detached: HashSet<_> = removed
+            .iter()
+            .filter(|id| direct_survives(id))
+            .cloned()
+            .collect();
+        let other_replaced = next.iter().any(|(id, new)| {
+            *id != self.account_id
+                && self
+                    .others
+                    .get(id)
+                    .is_some_and(|old| !Arc::ptr_eq(old, new))
+        });
         let was_linked = self.broker_accounts.contains_key(&self.account_id);
         let first = next
             .get_key_value(&self.account_id)
@@ -157,15 +195,80 @@ impl Nimbra {
         if reconnected {
             self.reconnect_direct = None;
         }
+        reconcile_delivery_clients(
+            &mut self.delivery_clients,
+            same_scope,
+            user,
+            &self.broker_grants,
+            &grants,
+            &next,
+        );
+        let same_route =
+            |account: &str| match (self.broker_accounts.get(account), next.get(account)) {
+                (Some(old), Some(new)) => same_scope && Arc::ptr_eq(old, new),
+                (None, None) => true,
+                _ => false,
+            };
+        let schedules_changed = self.broker_accounts.len() != next.len()
+            || next.keys().any(|account| !same_route(account));
+        if schedules_changed {
+            // A reconnected mailbox can reuse provider draft IDs. Drop its old
+            // previews and pending reads before exposing the new route.
+            self.scheduled_drafts.retain_accounts(same_route);
+        }
+        self.broker_user = user.map(str::to_owned);
         self.broker_grants = grants;
         self.broker_accounts = next;
         self.broker_session = session;
-        self.settings
+        let rows_changed = self
+            .settings
             .accounts
-            .retain(|account| !broker::is_linked(account));
-        self.settings.accounts.extend(restored);
+            .iter()
+            .filter(|row| broker::is_linked(row))
+            .ne(&restored);
+        if rows_changed {
+            self.settings
+                .accounts
+                .retain(|account| !broker::is_linked(account));
+            self.settings.accounts.extend(restored);
+            self.save_settings(cx);
+        }
 
-        if was_linked && !self.broker_accounts.contains_key(&self.account_id) {
+        let active = self.broker_accounts.get(&self.account_id).cloned();
+        let was_demo = self.is_demo();
+        let remount = mount_shown_broker(&mut self.connection, active.as_ref());
+        let detach = detached.contains(&self.account_id);
+        let background = if remount || (was_linked && active.is_none()) {
+            BackgroundBrokerAction::KeepShown
+        } else {
+            background_broker_action(
+                self.connection.is_some(),
+                &self.status,
+                other_replaced || !detached.is_empty(),
+            )
+        };
+        for id in &removed {
+            self.others.remove(id);
+            if let Some(fill) = self.fills.remove(id) {
+                fill.stop();
+            }
+        }
+        if remount || detach || background == BackgroundBrokerAction::RefreshShown {
+            self.retire_broker_requests(cx);
+        }
+        if detach {
+            self.connection = None;
+            let registered = if self.is_microsoft(&self.account_id) {
+                self.microsoft.is_some()
+            } else {
+                self.config.is_some()
+            };
+            if registered {
+                self.connect(false, cx);
+            } else if self.store.is_none() {
+                self.status = Status::SignedOut;
+            }
+        } else if was_linked && active.is_none() {
             let next = self
                 .settings
                 .accounts
@@ -178,10 +281,23 @@ impl Nimbra {
             } else {
                 self.status = Status::SignedOut;
             }
-        } else if was_linked && !same_session {
-            self.connection = self.broker_accounts.get(&self.account_id).cloned();
-            self.fetch_inbox(cx);
-        } else if self.connection.is_none()
+        } else if remount {
+            if was_demo {
+                self.pictures.use_kept_lookup(&self.settings.avatar_order());
+            }
+            if let Some(fill) = self.fills.remove(&self.account_id) {
+                fill.stop();
+            }
+            if let (Some(client), Some(store)) = (&active, self.store.clone()) {
+                client.keep_rows_in(&store);
+                self.recover_broker_drafts(self.account_id.clone(), store, cx);
+            }
+            self.open_store(cx);
+        } else if background == BackgroundBrokerAction::SelectFirst
+            && !self
+                .broker_grants
+                .get(&self.account_id)
+                .is_some_and(|g| g.kind == broker_local::Connection::Reconnected)
             && let Some(first) = first
         {
             if self.is_demo() {
@@ -193,9 +309,12 @@ impl Nimbra {
                 self.switch_account(first, cx);
             }
         }
+        let removed: Vec<_> = removed
+            .into_iter()
+            .filter(|id| !detached.contains(id))
+            .collect();
         for id in &removed {
             self.forget_db(id);
-            self.others.remove(id);
             self.other_stores.remove(id);
             self.snoozed_away.remove(id);
             self.away_waiting.remove(id);
@@ -222,15 +341,46 @@ impl Nimbra {
                 let _ = window.update(cx, |_, window, _| window.remove_window());
             }
         }
-        if !same_session {
-            for id in self.broker_accounts.keys() {
-                self.others.remove(id);
-            }
-        }
         self.connect_others(cx);
-        self.save_settings(cx);
+        if background == BackgroundBrokerAction::RefreshShown {
+            self.open_store(cx);
+        }
+        if (self.offline || self.waiting_mail().next().is_some()) && !self.retrying {
+            self.went_offline(cx);
+        }
+        if remount || other_replaced {
+            self.tend_fills(cx);
+        }
+        if schedules_changed {
+            self.scheduled_changed(cx);
+        }
         cx.notify();
         Ok(())
+    }
+
+    /// The mailbox is still the same. Invalidate work carrying old client
+    /// credentials without switching views, closing drafts or moving the store.
+    fn retire_broker_requests(&mut self, cx: &mut Context<Self>) {
+        self.account_gen = self.account_gen.wrapping_add(1);
+        self.checks.forget();
+        self.opening = None;
+        self.prefetching = false;
+        self.loading_more = false;
+        self.stop_retrying();
+        // The outstanding local outbox read also used account_gen. Resume it
+        // from the same store and keep the count of catch-ups made meanwhile.
+        if self.outbox_pending.is_some()
+            && let Some(store) = &self.store
+        {
+            let generation = self.account_gen;
+            let reading = store.read_soon::<Outbox>("outbox");
+            cx.spawn(async move |this, cx| {
+                let read = reading.await.ok().flatten();
+                this.update(cx, |this, cx| this.outbox_read(generation, read, cx))
+                    .ok();
+            })
+            .detach();
+        }
     }
 
     /// Opens Google's consent page in the browser and waits for it in the background. For
@@ -490,10 +640,13 @@ impl Nimbra {
                 })
                 .await;
             this.update(cx, |this, cx| {
-                if this.account_gen != generation
-                    || this.account_id != id
-                    || this.connection.is_some()
-                {
+                if !awaiting_direct_credential(
+                    generation,
+                    this.account_gen,
+                    &id,
+                    &this.account_id,
+                    this.connection.is_some(),
+                ) {
                     return;
                 }
                 match token {
@@ -542,10 +695,13 @@ impl Nimbra {
                 })
                 .await;
             this.update(cx, |this, cx| {
-                if this.account_gen != generation
-                    || this.account_id != id
-                    || this.connection.is_some()
-                {
+                if !awaiting_direct_credential(
+                    generation,
+                    this.account_gen,
+                    &id,
+                    &this.account_id,
+                    this.connection.is_some(),
+                ) {
                     return;
                 }
                 match credential {
@@ -612,15 +768,17 @@ impl Nimbra {
     /// Opens a connection to every signed-in account that is not shown (their sign-ins are
     /// in the keychain). Accounts already connected are left as they are.
     pub(super) fn connect_others(&mut self, cx: &mut Context<Self>) {
-        let linked: Vec<_> = self
-            .broker_accounts
-            .iter()
-            .filter(|(id, _)| **id != self.account_id && !self.others.contains_key(*id))
-            .map(|(id, client)| (id.clone(), client.clone()))
-            .collect();
-        for (id, client) in linked {
-            self.others.insert(id.clone(), client);
-            self.open_other_store(id, cx);
+        let linked = mount_other_brokers(&self.account_id, &self.broker_accounts, &mut self.others);
+        for id in linked {
+            if let Some(fill) = self.fills.remove(&id) {
+                fill.stop();
+            }
+            if let Some(store) = self.other_stores.get(&id).cloned() {
+                self.others[&id].keep_rows_in(&store);
+                self.recover_broker_drafts(id, store, cx);
+            } else {
+                self.open_other_store(id, cx);
+            }
         }
         let config = self.config.clone();
         let missing: Vec<String> = self
@@ -658,9 +816,12 @@ impl Nimbra {
                     .await;
                 this.update(cx, |this, cx| {
                     for (credential, id) in found {
-                        if id != this.account_id
-                            && !this.others.contains_key(&id)
-                            && let Some(connection) = this.imap_connection(&id, Some(credential))
+                        if awaiting_other_credential(
+                            &id,
+                            &this.account_id,
+                            &this.settings.accounts,
+                            &this.others,
+                        ) && let Some(connection) = this.imap_connection(&id, Some(credential))
                         {
                             this.others.insert(id.clone(), connection);
                             this.open_other_store(id, cx);
@@ -691,7 +852,12 @@ impl Nimbra {
                 .await;
             this.update(cx, |this, cx| {
                 for (id, token) in found {
-                    if id != this.account_id && this.settings.accounts.iter().any(|a| a.id == id) {
+                    if awaiting_other_credential(
+                        &id,
+                        &this.account_id,
+                        &this.settings.accounts,
+                        &this.others,
+                    ) {
                         let client = gmail::Client::new(config.clone(), token, id.clone());
                         let email = this.email_of(&id).unwrap_or_default();
                         this.others
@@ -743,6 +909,7 @@ impl Nimbra {
                     if waiting {
                         this.away_waiting.insert(account.clone());
                     }
+                    this.recover_broker_drafts(account.clone(), store.clone(), cx);
                     this.other_stores.insert(account.clone(), store);
                     if let Some(db) = db {
                         this.db_opened(account.clone(), db, cx);
@@ -1409,7 +1576,13 @@ impl Nimbra {
             |m| self.thread_key(m),
             |m| m.timestamp_ms,
         );
-        self.mails = crate::data::merge(&self.mails, relisted.list);
+        // Scheduled supplies the complete current preview or an empty placeholder.
+        // Reusing a thread body here would also reuse its previous recipients.
+        self.mails = if self.in_scheduled() {
+            relisted.list
+        } else {
+            crate::data::merge(&self.mails, relisted.list)
+        };
         let now = |row: usize| relisted.moved.get(row).copied().flatten();
         for &position in relisted.back.iter().rev() {
             self.forget_cleared(position, cx);
@@ -1622,7 +1795,7 @@ impl Nimbra {
                 &root,
                 option_env!("NIMBRA_SUPABASE_URL").unwrap_or_default(),
                 owner,
-                remote,
+                &remote.mailbox.id,
             )
             .suppress()
         })();
@@ -1632,7 +1805,7 @@ impl Nimbra {
             return false;
         }
         if let Some(session) = &self.broker_session {
-            session.suppress(remote);
+            session.suppress(&remote.mailbox.id);
         }
         self.broker_grants.remove(account);
         self.broker_accounts.remove(account);
@@ -1795,10 +1968,213 @@ impl Nimbra {
     /// Whether an error ends the shown account's sign-in. Other accounts' connections are in
     /// use too (All inboxes, message windows, requests from before a switch): theirs do not.
     pub(super) fn shown_signed_out(&self, error: &anyhow::Error) -> bool {
-        error
-            .downcast_ref::<mail::SignedOut>()
-            .is_some_and(|e| e.account.is_empty() || e.account == self.account_id)
+        broker_denial(
+            error,
+            &self.account_id,
+            &self.broker_grants,
+            &self.broker_accounts,
+        )
+        .is_none()
+            && error
+                .downcast_ref::<mail::SignedOut>()
+                .is_some_and(|e| e.account.is_empty() || e.account == self.account_id)
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum BrokerDenial {
+    Retired,
+    Shown,
+    Background,
+}
+
+impl BrokerDenial {
+    pub(super) fn update_status(&self, status: &mut Status) {
+        if *self == Self::Shown && *status == Status::Loading {
+            *status = Status::ReconnectMailbox;
+        }
+    }
+}
+
+/// Legacy operations report only a native ID. They cannot invalidate the
+/// authorization of a broker client that subsequently took over that ID.
+pub(super) fn broker_denial(
+    error: &anyhow::Error,
+    shown: &str,
+    grants: &HashMap<String, broker_local::Grant>,
+    clients: &HashMap<String, Arc<mail::Client>>,
+) -> Option<BrokerDenial> {
+    let account = &error.downcast_ref::<mail::SignedOut>()?.account;
+    if let Some(id) = mail_oauth::denied_grant(error) {
+        let current = clients.contains_key(account)
+            && grants.get(account).is_some_and(|g| g.mailbox.id == id);
+        return Some(if !current {
+            BrokerDenial::Retired
+        } else if account == shown {
+            BrokerDenial::Shown
+        } else {
+            BrokerDenial::Background
+        });
+    }
+    (clients.contains_key(account)
+        || (account.is_empty() && clients.contains_key(shown))
+        || grants
+            .get(account)
+            .is_some_and(|g| g.kind == broker_local::Connection::Reconnected))
+    .then_some(BrokerDenial::Retired)
+}
+
+#[derive(Default)]
+pub(super) struct ListingErrors {
+    pub(super) first_was_busy: bool,
+    pub(super) all_failed: Option<anyhow::Error>,
+}
+
+impl ListingErrors {
+    pub(super) fn record(
+        &mut self,
+        error: anyhow::Error,
+        shown: &str,
+        grants: &HashMap<String, broker_local::Grant>,
+        clients: &HashMap<String, Arc<mail::Client>>,
+    ) {
+        if self.all_failed.is_none() {
+            self.first_was_busy = kept::is_busy(&error);
+        } else if broker_denial(&error, shown, grants, clients) != Some(BrokerDenial::Shown) {
+            return;
+        }
+        self.all_failed = Some(error);
+    }
+}
+
+/// Keep a held send attached to the same authorized mailbox across a grant
+/// rotation. Revocation of the owner permanently disconnects its existing jobs.
+fn reconcile_delivery_clients(
+    deliveries: &mut HashMap<String, DeliveryClient>,
+    same_scope: bool,
+    user: Option<&str>,
+    previous: &HashMap<String, broker_local::Grant>,
+    grants: &HashMap<String, broker_local::Grant>,
+    clients: &HashMap<String, Arc<mail::Client>>,
+) {
+    deliveries.retain(|id, delivery| {
+        if let Some(grant) = grants.get(id)
+            && grant.kind != broker_local::Connection::Direct
+            && !user.is_some_and(|user| delivery.accepts(Some(&grant.owner(user))))
+        {
+            delivery.replace(None);
+            return false;
+        }
+        if let Some(old) = previous.get(id)
+            && old.kind != broker_local::Connection::Direct
+        {
+            let same_owner = same_scope
+                && grants.get(id).is_some_and(|new| {
+                    new.kind != broker_local::Connection::Direct
+                        && (new.mailbox.id == old.mailbox.id
+                            || new.mailbox.same_provider_identity(&old.mailbox))
+                });
+            if !same_owner {
+                delivery.replace(None);
+                return false;
+            }
+            // The grant may temporarily be missing from the verified list.
+            delivery.replace(clients.get(id).cloned());
+        } else if let Some(client) = clients.get(id) {
+            delivery.replace(Some(client.clone()));
+        }
+        true
+    });
+}
+
+fn awaiting_direct_credential(
+    started: u64,
+    current: u64,
+    id: &str,
+    shown: &str,
+    connected: bool,
+) -> bool {
+    started == current && id == shown && !connected
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum BackgroundBrokerAction {
+    KeepShown,
+    RefreshShown,
+    SelectFirst,
+}
+
+// Only a connected window can have an aggregate mail fetch to refresh. A
+// pending native sign-in owns its generation and its selection until it lands.
+fn background_broker_action(
+    connected: bool,
+    status: &Status,
+    changed: bool,
+) -> BackgroundBrokerAction {
+    match (connected, status) {
+        (_, Status::SigningIn) => BackgroundBrokerAction::KeepShown,
+        (true, _) if changed => BackgroundBrokerAction::RefreshShown,
+        (false, Status::SignedOut | Status::Demo | Status::Failed(_)) => {
+            BackgroundBrokerAction::SelectFirst
+        }
+        _ => BackgroundBrokerAction::KeepShown,
+    }
+}
+
+fn awaiting_other_credential(
+    id: &str,
+    shown: &str,
+    saved: &[crate::settings::AccountRef],
+    connected: &HashMap<String, Arc<mail::Client>>,
+) -> bool {
+    id != shown && !connected.contains_key(id) && saved.iter().any(|account| account.id == id)
+}
+
+fn broker_client(
+    session: &mail_oauth::BrokerSession,
+    mailbox: &mail_oauth::Mailbox,
+    id: &str,
+    previous: Option<(&broker_local::Grant, &Arc<mail::Client>)>,
+) -> anyhow::Result<Arc<mail::Client>> {
+    if let Some((grant, client)) = previous
+        && grant.mailbox.id == mailbox.id
+    {
+        return Ok(client.clone());
+    }
+    session.connection(mailbox, id)
+}
+
+// Reconciliation retains the same Arc only for the same authorized session and grant.
+fn needs_broker_client(live: Option<&Arc<mail::Client>>, authorized: &Arc<mail::Client>) -> bool {
+    live.is_none_or(|client| !Arc::ptr_eq(client, authorized))
+}
+
+fn mount_shown_broker(
+    live: &mut Option<Arc<mail::Client>>,
+    authorized: Option<&Arc<mail::Client>>,
+) -> bool {
+    if let Some(client) = authorized
+        && needs_broker_client(live.as_ref(), client)
+    {
+        *live = Some(client.clone());
+        return true;
+    }
+    false
+}
+
+fn mount_other_brokers(
+    shown: &str,
+    authorized: &HashMap<String, Arc<mail::Client>>,
+    live: &mut HashMap<String, Arc<mail::Client>>,
+) -> Vec<String> {
+    let mut changed = Vec::new();
+    for (id, client) in authorized {
+        if id != shown && needs_broker_client(live.get(id), client) {
+            live.insert(id.clone(), client.clone());
+            changed.push(id.clone());
+        }
+    }
+    changed
 }
 
 /// The file the user picked as a picture, read no further than the largest one taken
@@ -1824,6 +2200,517 @@ fn keep_picture(store: &crate::store::Store, bytes: Vec<u8>) -> anyhow::Result<V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_broker_relink_preserves_a_pending_native_sign_in() {
+        use BackgroundBrokerAction::*;
+        for status in [Status::Loading, Status::SigningIn, Status::Ready] {
+            assert_eq!(background_broker_action(false, &status, true), KeepShown);
+        }
+        assert_eq!(
+            background_broker_action(true, &Status::SigningIn, true),
+            KeepShown
+        );
+        assert_eq!(
+            background_broker_action(true, &Status::Ready, true),
+            RefreshShown
+        );
+        assert_eq!(
+            background_broker_action(true, &Status::Ready, false),
+            KeepShown
+        );
+        assert_eq!(
+            background_broker_action(false, &Status::SignedOut, true),
+            SelectFirst
+        );
+    }
+
+    #[test]
+    fn broker_relink_replaces_live_clients_once_and_rejects_retired_completions()
+    -> anyhow::Result<()> {
+        let session =
+            mail_oauth::BrokerSession::new("https://fixture.invalid", "sb_publishable_fixture")?;
+        let old = mail_oauth::Mailbox {
+            id: "b1329e74-4086-463f-854b-bf5d735560e1".into(),
+            provider: "google".into(),
+            email: "test@example.invalid".into(),
+            identity: Some("A".repeat(43)),
+        };
+        let fresh = mail_oauth::Mailbox {
+            id: "051dc9f4-a4f6-4572-9fee-9c70ecd7719c".into(),
+            ..old.clone()
+        };
+        let grant = |mailbox| broker_local::Grant {
+            mailbox,
+            kind: broker_local::Connection::Reconnected,
+        };
+        let previous = grant(old.clone());
+        let next = grant(fresh.clone());
+        for id in ["", "ab01"] {
+            let old_client = broker_client(&session, &old, id, None)?;
+            // No bearer or authorized grant. The genuine provider client fails
+            // inside its token source, before making a provider request.
+            let denied = old_client.profile().unwrap_err();
+            assert_eq!(mail_oauth::denied_grant(&denied), Some(old.id.as_str()));
+            let canonical = broker_client(&session, &fresh, id, Some((&previous, &old_client)))?;
+            assert!(!Arc::ptr_eq(&old_client, &canonical));
+            let unchanged = broker_client(&session, &fresh, id, Some((&next, &canonical)))?;
+            assert!(Arc::ptr_eq(&canonical, &unchanged));
+            let grants = HashMap::from([(id.to_owned(), next.clone())]);
+            let authorized = HashMap::from([(id.to_owned(), canonical.clone())]);
+            let mut shown = Some(old_client.clone());
+            assert!(mount_shown_broker(&mut shown, Some(&canonical)));
+            assert!(!mount_shown_broker(&mut shown, Some(&unchanged)));
+            assert!(Arc::ptr_eq(shown.as_ref().unwrap(), &canonical));
+            let mut row = old.account()?;
+            row.id = id.into();
+            let rows = [row];
+            assert!(awaiting_other_credential(
+                id,
+                "cd02",
+                &rows,
+                &HashMap::new()
+            ));
+            let mut others = HashMap::from([(id.to_owned(), old_client)]);
+            assert_eq!(mount_other_brokers("cd02", &authorized, &mut others), [id]);
+            assert!(mount_other_brokers("cd02", &authorized, &mut others).is_empty());
+            assert!(Arc::ptr_eq(&others[id], &canonical));
+            assert!(!awaiting_other_credential(id, "cd02", &rows, &others));
+            assert_eq!(
+                broker_denial(&denied, id, &grants, &authorized),
+                Some(BrokerDenial::Retired)
+            );
+            let direct = anyhow::anyhow!(mail::SignedOut { account: id.into() });
+            assert_eq!(
+                broker_denial(&direct, id, &grants, &authorized),
+                Some(BrokerDenial::Retired)
+            );
+            assert_eq!(
+                broker_denial(&canonical.profile().unwrap_err(), id, &grants, &authorized),
+                Some(BrokerDenial::Shown)
+            );
+            let denied_now = canonical.profile().unwrap_err();
+            let mut loading = Status::Loading;
+            let background = broker_denial(&denied_now, "other", &grants, &authorized).unwrap();
+            assert_eq!(background, BrokerDenial::Background);
+            background.update_status(&mut loading);
+            broker_denial(&denied, id, &grants, &authorized)
+                .unwrap()
+                .update_status(&mut loading);
+            assert!(loading == Status::Loading);
+            let denial = broker_denial(&denied_now, id, &grants, &authorized).unwrap();
+            denial.update_status(&mut loading);
+            assert!(loading == Status::ReconnectMailbox);
+            let mut cached = Status::Ready;
+            denial.update_status(&mut cached);
+            assert!(cached == Status::Ready);
+            assert!(!awaiting_direct_credential(1, 2, id, id, false));
+            assert!(!awaiting_direct_credential(2, 2, id, id, shown.is_some()));
+            assert!(awaiting_direct_credential(2, 2, id, id, false));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn held_send_uses_the_relinked_provider_once_and_stays_held_across_an_unlink()
+    -> anyhow::Result<()> {
+        use nimbra_core::testing::Fake;
+        let old = Fake::new("one@example.invalid");
+        let new = Fake::new("one@example.invalid");
+        let grant = |id: &str| broker_local::Grant {
+            mailbox: mail_oauth::Mailbox {
+                id: id.into(),
+                provider: "google".into(),
+                email: old.email.clone(),
+                identity: Some("A".repeat(43)),
+            },
+            kind: broker_local::Connection::Reconnected,
+        };
+        let before = HashMap::from([("local".into(), grant("old"))]);
+        let after = HashMap::from([("local".into(), grant("new"))]);
+        let client: Arc<mail::Client> = old.clone();
+        let routes = || {
+            HashMap::from([(
+                "local".to_owned(),
+                DeliveryClient::scoped(Some(before["local"].owner("user-a")), Some(client.clone())),
+            )])
+        };
+        let authorized: HashMap<String, Arc<mail::Client>> =
+            HashMap::from([("local".to_owned(), new.clone() as Arc<mail::Client>)]);
+        let store = Arc::new(crate::store::Store::temp());
+        let make_job = |route| {
+            Job::with_delivery(
+                "local".into(),
+                1,
+                route,
+                Some(store.clone()),
+                QueuedMail {
+                    draft_id: None,
+                    outgoing: mail::Outgoing {
+                        subject: "Held message".into(),
+                        ..Default::default()
+                    },
+                },
+            )
+        };
+        let mut deliveries = routes();
+        let job = make_job(deliveries["local"].clone())?;
+        // A claimed job in the undo window and a later catch-up share one durable record.
+        reconcile_delivery_clients(
+            &mut deliveries,
+            true,
+            Some("user-a"),
+            &before,
+            &before,
+            &HashMap::new(),
+        );
+        assert!(job.send().unwrap().unwrap_err().is::<mail::Offline>());
+        assert!(job.kept());
+        assert_eq!(job.stage(), Stage::Held);
+        assert!(Job::left_behind("local", &client, &store).is_empty());
+        reconcile_delivery_clients(
+            &mut deliveries,
+            true,
+            Some("user-a"),
+            &before,
+            &after,
+            &authorized,
+        );
+        let done = crate::outbox::catch_up(new.as_ref(), &[], std::slice::from_ref(&job))?;
+        assert_eq!(done.sent, 1);
+        assert!(job.send().is_none());
+        assert!(old.sent.lock().unwrap().is_empty());
+        assert_eq!(new.sent.lock().unwrap().len(), 1);
+        for (same_scope, identity) in [(false, "A"), (true, "B")] {
+            let mut other = after.clone();
+            other.get_mut("local").unwrap().mailbox.identity = Some(identity.repeat(43));
+            let mut deliveries = routes();
+            let held = make_job(deliveries["local"].clone())?;
+            reconcile_delivery_clients(
+                &mut deliveries,
+                same_scope,
+                Some("user-a"),
+                &before,
+                &other,
+                &authorized,
+            );
+            assert!(held.send().unwrap().unwrap_err().is::<mail::Offline>());
+            assert_eq!(held.stage(), Stage::Held);
+            assert!(!deliveries.contains_key("local"));
+            held.forget();
+        }
+        assert_eq!(new.sent.lock().unwrap().len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn cold_store_recovery_requires_the_workspace_that_authorized_the_message() -> anyhow::Result<()>
+    {
+        let (store, release) = crate::store::Store::temp_held();
+        release.send(()).unwrap();
+        let original = nimbra_core::testing::Fake::new("one@example.invalid");
+        let replacement = nimbra_core::testing::Fake::new("one@example.invalid");
+        let session = |user: &str, grant: &str, subject: &str, client: Arc<mail::Client>| {
+            let grant = broker_local::Grant {
+                kind: broker_local::Connection::Reconnected,
+                mailbox: mail_oauth::Mailbox {
+                    provider: "google".into(),
+                    email: original.email.clone(),
+                    id: grant.into(),
+                    identity: Some(subject.repeat(43)),
+                },
+            };
+            DeliveryClient::scoped(Some(grant.owner(user)), Some(client))
+        };
+        let held = Job::with_delivery(
+            "local".into(),
+            1,
+            session("A", "first", "X", original.clone()),
+            Some(store.clone()),
+            QueuedMail {
+                draft_id: None,
+                outgoing: mail::Outgoing {
+                    subject: "Held before quit".into(),
+                    ..Default::default()
+                },
+            },
+        )?;
+        assert!(held.keep());
+        drop(held);
+        let reopened = Arc::new(crate::store::Store::temp_like(&store));
+        drop(store);
+        for (profile, grant, subject) in [
+            ("B", "first", "X"),
+            ("B", "second", "X"),
+            ("A", "second", "Y"),
+        ] {
+            assert!(
+                Job::recover(
+                    "local",
+                    session(profile, grant, subject, replacement.clone()),
+                    &reopened,
+                    false
+                )
+                .is_empty()
+            );
+        }
+        // A broker without subject metadata still knows the exact grant.
+        // An offline attempt writes Held again before the next process opens it.
+        let legacy = Job::recover(
+            "local",
+            session("A", "first", "", original.clone()),
+            &reopened,
+            false,
+        );
+        assert_eq!(legacy.len(), 1);
+        original
+            .offline
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(legacy[0].send().unwrap().unwrap_err().is::<mail::Offline>());
+        assert_eq!(legacy[0].stage(), Stage::Held);
+        drop(legacy);
+        original
+            .offline
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let next_launch = Arc::new(crate::store::Store::temp_like(&reopened));
+        drop(reopened);
+        let reopened = next_launch;
+        let direct: Arc<mail::Client> = replacement.clone();
+        assert!(Job::left_behind("local", &direct, &reopened).is_empty());
+        let jobs = Job::recover(
+            "local",
+            session("A", "rotated", "X", original.clone()),
+            &reopened,
+            false,
+        );
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].stage(), Stage::Held);
+        jobs[0].send().unwrap()?;
+        assert!(jobs[0].send().is_none());
+        assert_eq!(original.sent.lock().unwrap().len(), 1);
+        assert!(replacement.sent.lock().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn scheduled_draft_keeps_its_workspace_through_quit_reopen_and_dispatch() -> anyhow::Result<()>
+    {
+        let (store, release) = crate::store::Store::temp_held();
+        release.send(()).unwrap();
+        // Both profiles can access exactly the same provider mailbox and draft ID.
+        let provider = nimbra_core::testing::Fake::new("author@example.invalid");
+        let grant = |id: &str| broker_local::Grant {
+            mailbox: mail_oauth::Mailbox {
+                provider: "google".into(),
+                email: provider.email.clone(),
+                id: id.into(),
+                identity: Some("X".repeat(43)),
+            },
+            kind: broker_local::Connection::Reconnected,
+        };
+        let original = grant("first").owner("profile-a");
+        let route = |owner| DeliveryClient::scoped(Some(owner), Some(provider.clone()));
+        let mail = QueuedMail {
+            draft_id: None,
+            outgoing: mail::Outgoing {
+                subject: "Scheduled across quit".into(),
+                to: "other@example.invalid".into(),
+                ..Default::default()
+            },
+        };
+        let schedule = Scheduled {
+            owner: Some(original.clone()),
+            account: Some("ab01".into()),
+            draft_id: String::new(),
+            at_ms: 123,
+            subject: mail.outgoing.subject.clone(),
+        };
+        let job = Job::checkpoint(
+            "ab01".into(),
+            1,
+            route(original),
+            Some(store.clone()),
+            mail,
+            Stage::Unscheduled,
+        )?;
+        leaving::Leaving {
+            sends: vec![],
+            unfinished: vec![leaving::Unfinished {
+                job,
+                edits: 1,
+                saved: Default::default(),
+                later: Some(("keeper".into(), Some(store.clone()), schedule)),
+            }],
+            changes: vec![],
+            saves: Default::default(),
+            writes: Default::default(),
+        }
+        .finish(std::time::Instant::now() + Duration::from_secs(5));
+        let reopened = crate::store::Store::temp_like(&store);
+        drop(store);
+        let mut items = scheduled::list(&reopened);
+        assert_eq!(items.len(), 1);
+        let item = items.pop().unwrap();
+        assert_eq!((item.at_ms, item.account.as_deref()), (123, Some("ab01")));
+        assert!(provider.drafts.lock().unwrap().contains_key(&item.draft_id));
+
+        let wrong = grant("next").owner("profile-b");
+        let wrong_route = route(wrong.clone());
+        assert_eq!(
+            scheduled::send_authorized(&reopened, &wrong_route, &item),
+            None
+        );
+        let forged = Scheduled {
+            owner: Some(wrong),
+            ..item.clone()
+        };
+        assert_eq!(
+            scheduled::send_authorized(&reopened, &wrong_route, &forged),
+            None
+        );
+        assert_eq!(
+            scheduled::send(&reopened, provider.as_ref(), &item.draft_id),
+            None
+        );
+        assert_eq!(scheduled::list(&reopened), std::slice::from_ref(&item));
+        assert!(provider.sent.lock().unwrap().is_empty());
+        let current = route(grant("rotated").owner("profile-a"));
+        let stale_time = Scheduled {
+            at_ms: 122,
+            ..item.clone()
+        };
+        assert_eq!(
+            scheduled::send_authorized(&reopened, &current, &stale_time),
+            None
+        );
+        assert_eq!(
+            scheduled::send_authorized(&reopened, &current, &item),
+            Some(Outcome::Sent)
+        );
+        assert_eq!(scheduled::send_authorized(&reopened, &current, &item), None);
+        assert!(scheduled::list(&reopened).is_empty());
+        assert_eq!(provider.sent.lock().unwrap().len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn all_inboxes_selects_the_shown_denial_in_either_account_order() -> anyhow::Result<()> {
+        let session =
+            mail_oauth::BrokerSession::new("https://fixture.invalid", "sb_publishable_fixture")?;
+        let mut clients = HashMap::new();
+        let mut grants = HashMap::new();
+        for (id, remote) in [
+            ("ab01", "051dc9f4-a4f6-4572-9fee-9c70ecd7719c"),
+            ("cd02", "b1329e74-4086-463f-854b-bf5d735560e1"),
+        ] {
+            let mailbox = mail_oauth::Mailbox {
+                id: remote.into(),
+                provider: "google".into(),
+                email: format!("{id}@example.invalid"),
+                identity: None,
+            };
+            clients.insert(id.to_owned(), broker_client(&session, &mailbox, id, None)?);
+            grants.insert(
+                id.to_owned(),
+                broker_local::Grant {
+                    mailbox,
+                    kind: broker_local::Connection::Reconnected,
+                },
+            );
+        }
+        for order in [["ab01", "cd02"], ["cd02", "ab01"]] {
+            let mut errors = ListingErrors::default();
+            for id in order {
+                errors.record(
+                    clients[id].profile().unwrap_err(),
+                    "ab01",
+                    &grants,
+                    &clients,
+                );
+            }
+            let denial =
+                broker_denial(&errors.all_failed.unwrap(), "ab01", &grants, &clients).unwrap();
+            let mut status = Status::Loading;
+            denial.update_status(&mut status);
+            assert!(status == Status::ReconnectMailbox);
+        }
+        let mut partial = ListingErrors::default();
+        partial.record(mail::RateLimited.into(), "ab01", &grants, &clients);
+        partial.record(
+            clients["ab01"].profile().unwrap_err(),
+            "ab01",
+            &grants,
+            &clients,
+        );
+        assert!(partial.first_was_busy);
+        assert_eq!(
+            broker_denial(&partial.all_failed.unwrap(), "ab01", &grants, &clients),
+            Some(BrokerDenial::Shown)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn quit_between_grants_recovers_encrypted_writing_as_a_draft_only() -> anyhow::Result<()> {
+        let store = Arc::new(crate::store::Store::temp());
+        let provider = nimbra_core::testing::Fake::new("author@example.invalid");
+        let client: Arc<mail::Client> = provider.clone();
+        let mail = QueuedMail {
+            draft_id: None,
+            outgoing: mail::Outgoing {
+                to: "other@example.invalid".into(),
+                subject: "On the train".into(),
+                body: "Offline edits".into(),
+                ..Default::default()
+            },
+        };
+        let waiting = Job::new(
+            "local".into(),
+            2,
+            client.clone(),
+            Some(store.clone()),
+            mail.clone(),
+        )?;
+        assert!(waiting.keep());
+        drop(waiting);
+        let job = Job::checkpoint(
+            "local".into(),
+            1,
+            DeliveryClient::default(),
+            Some(store.clone()),
+            mail,
+            Stage::Writing,
+        )?;
+        leaving::Leaving {
+            sends: vec![],
+            unfinished: vec![leaving::Unfinished {
+                job,
+                edits: 1,
+                saved: Default::default(),
+                later: None,
+            }],
+            changes: vec![],
+            saves: Default::default(),
+            writes: Default::default(),
+        }
+        .finish(std::time::Instant::now() + Duration::from_secs(5));
+        let drafts = Job::recover("local", client.clone().into(), &store, true);
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].stage(), Stage::Writing);
+        assert!(drafts[0].send().is_none());
+        assert!(drafts[0].to_drafts());
+        let remote = provider.drafts.lock().unwrap();
+        let restored = remote.values().next().unwrap();
+        assert_eq!(
+            (&restored.to[..], &restored.subject[..], &restored.body[..]),
+            ("other@example.invalid", "On the train", "Offline edits")
+        );
+        assert!(provider.sent.lock().unwrap().is_empty());
+        let pending = Job::left_behind("local", &client, &store);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].stage(), Stage::Held);
+        Ok(())
+    }
 
     #[test]
     fn a_picked_file_is_read_no_further_than_the_largest_picture_taken() {

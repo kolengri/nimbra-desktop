@@ -26,20 +26,19 @@ impl Nimbra {
                 .map(|(keeper, list)| (keeper.as_str(), list.as_slice())),
         );
         scheduled_box::waiting(lists, shown, every)
+            .into_iter()
+            .filter(|w| {
+                let client = self.client_for(Some(&w.account));
+                let owner = self.delivery_owner(&w.account, client.as_ref());
+                crate::sending::DeliveryOwner::same(owner.as_ref(), w.item.owner.as_ref())
+            })
+            .collect()
     }
 
     /// How many the sidebar's Scheduled counts: the account shown's, or under All inboxes
     /// every account's. Scheduled is listed only while this is more than zero.
     pub(super) fn waiting_count(&self) -> usize {
         self.waiting(self.every_mode()).len()
-    }
-
-    /// What is waiting, as it changes: a change to this redraws Scheduled.
-    fn waiting_sig(&self) -> Vec<(String, String, i64)> {
-        self.waiting(true)
-            .into_iter()
-            .map(|w| (w.account, w.item.draft_id, w.item.at_ms))
-            .collect()
     }
 
     /// Scheduled's rows, soonest first.
@@ -52,9 +51,7 @@ impl Nimbra {
     }
 
     fn scheduled_mail(&self, w: &Waiting, every: bool) -> Mail {
-        let draft = self
-            .scheduled_drafts
-            .get(&(w.account.clone(), w.item.draft_id.clone()));
+        let draft = self.scheduled_drafts.get(w);
         let mut row = crate::data::Row {
             id: Some(format!("{SCHEDULED_ROW}{}", w.item.draft_id)),
             subject: w.item.subject.clone(),
@@ -74,7 +71,7 @@ impl Nimbra {
             (String::new(), self.email_of(&w.account).unwrap_or_default())
         };
         match draft {
-            Some(draft) => {
+            Some((_, draft)) => {
                 if !draft.subject.trim().is_empty() {
                     row.subject = draft.subject.clone();
                 }
@@ -117,6 +114,7 @@ impl Nimbra {
             })
             .unwrap_or_default();
         let mut mail = Mail::from(row);
+        mail.scheduled_page = draft.map(|(request, _)| format!("scheduled-{request}"));
         mail.initials = crate::data::initials(&first).into();
         mail.tone = crate::data::tone_for(&first);
         mail.time = scheduled_box::sends(w.item.at_ms).into();
@@ -153,8 +151,8 @@ impl Nimbra {
                     && (by_id.as_deref() == Some(w.item.draft_id.as_str())
                         || self
                             .scheduled_drafts
-                            .get(&(w.account.clone(), w.item.draft_id.clone()))
-                            .is_some_and(|d| d.thread_id == thread))
+                            .get(w)
+                            .is_some_and(|(_, draft)| draft.thread_id == thread))
             })
             .map(|w| w.item.at_ms)
     }
@@ -167,7 +165,7 @@ impl Nimbra {
     /// The lists changed (read again, a message sent, its time changed): Scheduled shows
     /// them as they are now, and goes away (to the Inbox) once nothing waits there.
     pub(super) fn scheduled_changed(&mut self, cx: &mut Context<Self>) {
-        let sig = self.waiting_sig();
+        let sig = self.waiting(true);
         let changed = sig != self.waiting_shown;
         self.waiting_shown = sig;
         self.fetch_scheduled_drafts(cx);
@@ -234,29 +232,22 @@ impl Nimbra {
             return;
         }
         for w in self.waiting(true) {
-            let key = (w.account.clone(), w.item.draft_id.clone());
-            if self.scheduled_drafts.contains_key(&key) || self.scheduled_fetching.contains(&key) {
-                continue;
-            }
             let Some(client) = self.client_for(Some(&w.account)) else {
                 continue;
             };
-            self.scheduled_fetching.insert(key.clone());
+            let Some(request) = self.scheduled_drafts.begin(&w) else {
+                continue;
+            };
             let generation = self.account_gen;
             cx.spawn(async move |this, cx| {
-                let id = key.1.clone();
-                // Goes to the network.
+                let id = w.item.draft_id.clone();
                 let fetched = cx
                     .background_executor()
                     .spawn(async move { client.draft(&id) })
                     .await;
                 this.update(cx, |this, cx| {
-                    this.scheduled_fetching.remove(&key);
-                    if this.account_gen != generation {
-                        return;
-                    }
-                    if let Ok(draft) = fetched {
-                        this.scheduled_drafts.insert(key, draft);
+                    let draft = fetched.ok().filter(|_| this.account_gen == generation);
+                    if this.scheduled_drafts.finish(&w, request, draft) {
                         if this.in_scheduled() {
                             this.show_scheduled(cx);
                         }
@@ -307,7 +298,7 @@ impl Nimbra {
     }
 
     /// Takes a message out of the list in memory at once (the store follows).
-    fn take_waiting(&mut self, keeper: &str, draft_id: &str) {
+    fn take_waiting(&mut self, keeper: &str, expected: &Scheduled) {
         let list = if keeper == self.account_id {
             &mut self.scheduled
         } else {
@@ -316,16 +307,14 @@ impl Nimbra {
                 None => return,
             }
         };
-        list.retain(|item| item.draft_id != draft_id);
+        list.retain(|item| !item.same_draft(expected));
     }
 
     /// The record of a waiting message, as its keeper's list has it.
     fn record_of(w: &Waiting, at_ms: i64) -> Scheduled {
         Scheduled {
-            draft_id: w.item.draft_id.clone(),
             at_ms,
-            subject: w.item.subject.clone(),
-            account: (w.account != w.keeper).then(|| w.account.clone()),
+            ..w.item.clone()
         }
     }
 
@@ -338,7 +327,7 @@ impl Nimbra {
             self.scheduled_away.get_mut(&keeper)
         };
         if let Some(list) = list {
-            list.retain(|kept| kept.draft_id != item.draft_id);
+            list.retain(|kept| !kept.same_draft(&item));
             list.push(item.clone());
         }
         if self.is_demo() {
@@ -392,17 +381,18 @@ impl Nimbra {
 
     /// Takes a message off its keeper's list, in memory at once and in the store.
     fn drop_schedule(&mut self, w: &Waiting, cx: &mut Context<Self>) {
-        self.take_waiting(&w.keeper, &w.item.draft_id);
+        self.take_waiting(&w.keeper, &w.item);
         if !self.is_demo() {
+            self.scheduled_drafts.forget(&w.account, &w.item.draft_id);
             if let Some(store) = self.store_of(&w.keeper) {
-                let id = w.item.draft_id.clone();
+                let expected = w.item.clone();
                 let writing = self.writes.begin();
                 cx.spawn(async move |this, cx| {
                     let removed = cx
                         .background_executor()
                         .spawn(async move {
                             let _writing = writing;
-                            scheduled::remove(&store, &id)
+                            scheduled::remove_item(&store, &expected)
                         })
                         .await;
                     this.update(cx, |this, cx| {
@@ -450,6 +440,10 @@ impl Nimbra {
         now: &str,
         cx: &mut Context<Self>,
     ) {
+        self.scheduled_drafts.forget(account, now);
+        if let Some(old) = before.filter(|old| *old != now) {
+            self.scheduled_drafts.forget(account, old);
+        }
         let Some(w) = before
             .and_then(|id| self.waiting_for(account, id))
             .or_else(|| self.waiting_for(account, now))
@@ -463,11 +457,6 @@ impl Nimbra {
             self.put_waiting(w.keeper.clone(), record, cx);
         }
         // Its edits show in Scheduled.
-        let key = (account.to_string(), now.to_string());
-        self.scheduled_drafts.remove(&key);
-        self.scheduled_drafts
-            .remove(&(account.to_string(), w.item.draft_id.clone()));
-        self.scheduled_fetching.remove(&key);
         self.fetch_scheduled_drafts(cx);
     }
 
@@ -508,16 +497,17 @@ impl Nimbra {
             cx.notify();
             return;
         };
+        let delivery = self.delivery_for(&w.account, client);
         let working = self.writes.begin();
         let subject = short(&w.item.subject, 40);
         cx.spawn(async move |this, cx| {
-            let id = w.item.draft_id.clone();
+            let expected = w.item.clone();
             // Goes to the network.
             let outcome = cx
                 .background_executor()
                 .spawn(async move {
                     let _working = working;
-                    scheduled::send(&store, &*client, &id)
+                    scheduled::send_authorized(&store, &delivery, &expected)
                 })
                 .await;
             this.update(cx, |this, cx| {
@@ -546,7 +536,7 @@ impl Nimbra {
     /// A new time was picked in Change time's menu: the open message sends then instead.
     pub(super) fn reschedule_picked(&mut self, at: i64, cx: &mut Context<Self>) {
         self.snooze_window = None;
-        let Some((account, draft_id)) = self.rescheduling.take() else {
+        let Some(selected) = self.rescheduling.take() else {
             return;
         };
         if at <= chrono::Utc::now().timestamp_millis() {
@@ -555,12 +545,12 @@ impl Nimbra {
         let Some(w) = self
             .waiting(true)
             .into_iter()
-            .find(|w| w.account == account && w.item.draft_id == draft_id)
+            .find(|w| w.account == selected.account && w.item.same_draft(&selected.item))
         else {
             self.tell("It is no longer scheduled.");
             return;
         };
-        if self.sending_scheduled.contains(&draft_id) {
+        if self.sending_scheduled.contains(&w.item.draft_id) {
             self.tell("It is being sent now.");
             return;
         }
@@ -699,14 +689,21 @@ impl Nimbra {
         let samples = crate::data::sample_scheduled();
         for (n, (draft, days, hour)) in samples.into_iter().enumerate() {
             let item = Scheduled {
+                owner: None,
                 draft_id: draft.id.clone(),
                 at_ms: at(days, hour) + n as i64,
                 subject: draft.subject.clone(),
                 account: None,
             };
-            self.scheduled_drafts
-                .insert((self.account_id.clone(), draft.id.clone()), draft);
-            self.scheduled.push(item);
+            let waiting = Waiting {
+                account: self.account_id.clone(),
+                keeper: self.account_id.clone(),
+                item,
+            };
+            if let Some(request) = self.scheduled_drafts.begin(&waiting) {
+                self.scheduled_drafts.finish(&waiting, request, Some(draft));
+            }
+            self.scheduled.push(waiting.item);
         }
         let rows: Vec<Mail> = self
             .waiting(false)
@@ -715,7 +712,7 @@ impl Nimbra {
             .collect();
         self.done.extend(std::iter::repeat_n(false, rows.len()));
         self.mails.extend(rows);
-        self.waiting_shown = self.waiting_sig();
+        self.waiting_shown = self.waiting(true);
     }
 }
 

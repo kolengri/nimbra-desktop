@@ -181,6 +181,44 @@ async function fixture() {
   };
 }
 
+Deno.test("verified list identity follows the provider subject across grant replacement", async () => {
+  const { store, accounts } = await fixture();
+  const row = {
+    id: linked,
+    user_id: owner,
+    provider: "google",
+    email: "same@example.com",
+    subject_hash: await digest("one"),
+  };
+  accounts.push(row);
+  const identity = async (user: string) => {
+    const list = await runAction(store, caller(user), {
+      action: "mailboxes.list",
+    }, false);
+    if (!("mailboxes" in list) || !list.mailboxes?.length) {
+      throw new Error("Missing mailbox list");
+    }
+    return list.mailboxes[0].identity;
+  };
+  const initial = await identity(owner);
+  equal(
+    initial,
+    await digest(
+      JSON.stringify(["mail-oauth-v1", owner, "google", row.subject_hash]),
+    ),
+  );
+  row.id = crypto.randomUUID();
+  equal(await identity(owner), initial);
+  row.subject_hash = await digest("two");
+  equal(await identity(owner) === initial, false);
+  row.subject_hash = await digest("one");
+  row.provider = "microsoft";
+  equal(await identity(owner) === initial, false);
+  row.provider = "google";
+  row.user_id = stranger;
+  equal(await identity(stranger) === initial, false);
+});
+
 for (const provider of ["google", "microsoft"] as const) {
   Deno.test(`${provider} consent binds identity, denies cross-profile access, and releases only access tokens`, async () => {
     const other = provider === "google" ? "microsoft" : "google";
@@ -372,7 +410,19 @@ for (const provider of ["google", "microsoft"] as const) {
       equal(await (await call({ action: "mailboxes.list" })).json(), {
         user_id: owner,
         oauthAvailable: { google: false, microsoft: false },
-        mailboxes: [{ id: linked, provider, email: "test@example.com" }],
+        mailboxes: [{
+          id: linked,
+          provider,
+          email: "test@example.com",
+          identity: await digest(
+            JSON.stringify([
+              "mail-oauth-v1",
+              owner,
+              provider,
+              accounts[0].subject_hash,
+            ]),
+          ),
+        }],
       });
       equal(
         (await call({ action: "oauth.begin", provider, proof })).status,

@@ -599,7 +599,7 @@ pub fn wanted<'a>(
     let latest = mail
         .html
         .as_deref()
-        .map(|html| (0, mail.header.message_id.as_str(), html, all || latest_open));
+        .map(|html| (0, mail.html_view_id(), html, all || latest_open));
     // Newest first, so the ones loaded ahead are the latest.
     let earlier = mail.earlier.iter().enumerate().filter_map(|(k, e)| {
         let open = all || e.expanded;
@@ -639,6 +639,22 @@ mod tests {
         assert_eq!(message_key("a:t1", "<m@x>", 2), "a:t1<<m@x>>");
         assert_eq!(message_key("a:t1", "", 2), "a:t1#2");
         assert_ne!(message_key("a:t1", "", 1), message_key("a:t2", "", 1));
+    }
+
+    #[test]
+    fn a_refetched_scheduled_draft_gets_a_new_original_page() {
+        let mut mail = crate::data::Mail {
+            scheduled_page: Some("scheduled-1".into()),
+            ..Default::default()
+        };
+        mail.html = Some("<p>First version</p>".into());
+        let key = |m: &crate::data::Mail| wanted(m, "account:draft", false, true)[0].key.clone();
+        let first = key(&mail);
+        assert_eq!(key(&mail), first);
+        mail.html = Some("<p>Second version</p>".into());
+        mail.scheduled_page = Some("scheduled-2".into());
+        assert_ne!(key(&mail), first);
+        assert!(mail.header.message_id.is_empty());
     }
 
     #[test]

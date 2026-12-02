@@ -1228,7 +1228,7 @@ impl Nimbra {
         let Some(waiting) = self.open_waiting() else {
             return;
         };
-        self.rescheduling = Some((waiting.account, waiting.item.draft_id));
+        self.rescheduling = Some(waiting);
         self.close_menu_window(cx);
         self.snooze_day = None;
         let viewport = window.viewport_size();

@@ -33,11 +33,13 @@ All `mail-api` requests are JSON POSTs with a Nimbra access bearer and the Supab
 
 | Action | Fields | Success |
 | --- | --- | --- |
-| `mailboxes.list` | None | `{user_id,mailboxes:[{id,provider,email}]}` |
+| `mailboxes.list` | None | `{user_id,mailboxes:[{id,provider,email,identity}],oauthAvailable:{google,microsoft}}` |
 | `oauth.begin` | `provider` (`google` or `microsoft`), `proof` (client-generated 32 random bytes in unpadded base64url), optional `returnTo` | `{url}` |
 | `oauth.finish` | Original `proof` and returned `receipt` | `{mailbox:{id,provider,email}}` |
 | `mailboxes.disconnect` | `id` | `{ok:true}` |
 | `mailboxes.access` | `id`, `audience` (`mail`, or `profile` for Microsoft Graph), optional `force` (boolean) | `{access_token,expires_at}` with Unix expiry in milliseconds |
+
+Each grant has its own `id`. The opaque `identity` remains stable for the same provider account within one Nimbra profile. Desktop uses it to recognize a replacement grant for a native mailbox the user already reconnected on this device. Older brokers omit `identity` and support explicit reconnection.
 
 The portal opens the returned consent URL in the external system browser. `returnTo: {kind:"app"}` selects `nimbrafork://oauth/complete` for the release build. Debug Android installations request `{kind:"app-debug"}` and receive `nimbrafork-debug://oauth/complete`. `returnTo: {kind:"loopback",port:43220}` selects `http://127.0.0.1:43220/nimbra/oauth/complete` after desktop starts its listener. Ports must be integers from 1024 through 65535. Both return URLs carry `resource=mail`, `provider`, and `attempt`, which matches the state of the authorization URL opened for this request. A successful return includes a `receipt`. A declined request includes `cancelled=1`. Clients ignore returns from earlier attempts. The grant stores only the validated port, with zero representing the release app and -1 the debug app URL. A grant begun without `returnTo` keeps the legacy confirmation page.
 

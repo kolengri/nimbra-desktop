@@ -645,3 +645,441 @@ index 5954c9860afe5199fe833fc225dc2370847f33b3..bc03073e69bb5f7b5d34b1d7658c87dd
  pub use composing::{
      draft_parts, message_html, message_html_quoting, split_draft_html, text_to_html,
  };
+diff --git a/crates/nimbra-core/src/scheduled.rs b/crates/nimbra-core/src/scheduled.rs
+index 1419a7e34281e39b32e9618d73c8883a2d0b085d..ba3ef75a6a81947af08bc0f6f562758cfb709e1c 100644
+--- a/crates/nimbra-core/src/scheduled.rs
++++ b/crates/nimbra-core/src/scheduled.rs
+@@ -4,13 +4,16 @@
+ use serde::{Deserialize, Serialize};
+ 
+ use crate::mail;
++use crate::sending::{DeliveryClient, DeliveryOwner};
+ use crate::store::Store;
+ 
+ const LIST: &str = "scheduled";
+ 
+ /// A message to send later: its saved draft and when.
+-#[derive(Clone, Serialize, Deserialize)]
++#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+ pub struct Scheduled {
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub owner: Option<DeliveryOwner>,
+     pub draft_id: String,
+     pub at_ms: i64,
+     pub subject: String,
+@@ -19,6 +22,14 @@ pub struct Scheduled {
+     pub account: Option<String>,
+ }
+ 
++impl Scheduled {
++    pub fn same_draft(&self, other: &Self) -> bool {
++        self.draft_id == other.draft_id
++            && self.account == other.account
++            && DeliveryOwner::same(self.owner.as_ref(), other.owner.as_ref())
++    }
++}
++
+ #[derive(Debug, PartialEq)]
+ pub enum Outcome {
+     Sent,
+@@ -32,7 +43,7 @@ pub fn list(store: &Store) -> Vec<Scheduled> {
+ 
+ pub fn add(store: &Store, item: Scheduled) -> anyhow::Result<()> {
+     store.update(LIST, |list: &mut Vec<Scheduled>| {
+-        list.retain(|kept| kept.draft_id != item.draft_id);
++        list.retain(|kept| !kept.same_draft(&item));
+         list.push(item);
+     })?;
+     Ok(())
+@@ -45,7 +56,7 @@ pub fn add_soon(
+     item: Scheduled,
+ ) -> futures::channel::oneshot::Receiver<anyhow::Result<()>> {
+     store.update_soon(LIST, move |list: &mut Vec<Scheduled>| {
+-        list.retain(|kept| kept.draft_id != item.draft_id);
++        list.retain(|kept| !kept.same_draft(&item));
+         list.push(item);
+     })
+ }
+@@ -53,7 +64,14 @@ pub fn add_soon(
+ /// Takes one off the list without sending it (its draft stays). Blocking.
+ pub fn remove(store: &Store, draft_id: &str) -> anyhow::Result<()> {
+     store.update(LIST, |list: &mut Vec<Scheduled>| {
+-        list.retain(|kept| kept.draft_id != draft_id);
++        list.retain(|kept| kept.draft_id != draft_id || kept.owner.is_some());
++    })?;
++    Ok(())
++}
++
++pub fn remove_item(store: &Store, item: &Scheduled) -> anyhow::Result<()> {
++    store.update(LIST, |list: &mut Vec<Scheduled>| {
++        list.retain(|kept| !kept.same_draft(item))
+     })?;
+     Ok(())
+ }
+@@ -61,21 +79,51 @@ pub fn remove(store: &Store, draft_id: &str) -> anyhow::Result<()> {
+ /// Sends one, unless someone else is on it or has sent it. `None`: nothing came of it.
+ /// Blocking.
+ pub fn send(store: &Store, client: &mail::Client, draft_id: &str) -> Option<Outcome> {
++    dispatch(
++        store,
++        draft_id,
++        |kept| kept.owner.is_none(),
++        || Some(client.send_saved_draft(draft_id)),
++    )
++}
++
++/// The list and the currently authorized route are consulted inside the send claim.
++/// A stale timer or a different workspace leaves the durable schedule intact.
++pub fn send_authorized(
++    store: &Store,
++    delivery: &DeliveryClient,
++    item: &Scheduled,
++) -> Option<Outcome> {
++    dispatch(
++        store,
++        &item.draft_id,
++        |kept| {
++            kept.same_draft(item)
++                && kept.at_ms == item.at_ms
++                && delivery.accepts(kept.owner.as_ref())
++        },
++        || Some(delivery.current()?.send_saved_draft(&item.draft_id)),
++    )
++}
++
++fn dispatch(
++    store: &Store,
++    draft_id: &str,
++    matches: impl Fn(&Scheduled) -> bool,
++    send: impl FnOnce() -> Option<anyhow::Result<()>>,
++) -> Option<Outcome> {
+     let name = claim_name(draft_id);
+     let _claim = store.claim(&name)?;
+-    if !list(store).iter().any(|item| item.draft_id == draft_id) {
+-        store.remove(&name);
+-        return None;
+-    }
+-    let outcome = match client.send_saved_draft(draft_id) {
++    let item = list(store)
++        .into_iter()
++        .find(|kept| kept.draft_id == draft_id && matches(kept))?;
++    let outcome = match send()? {
+         Ok(()) => Outcome::Sent,
+         Err(error) if mail::is_gone(&error) => Outcome::Gone,
+         // Tried again on a later check. That cannot send it twice: sending uses the draft up.
+         Err(_) => return None,
+     };
+-    let taken_out = store.update(LIST, |list: &mut Vec<Scheduled>| {
+-        list.retain(|item| item.draft_id != draft_id);
+-    });
++    let taken_out = remove_item(store, &item);
+     if taken_out.is_err() {
+         eprintln!("nimbra: could not save the send-later list");
+     }
+diff --git a/crates/nimbra-core/src/sending.rs b/crates/nimbra-core/src/sending.rs
+index 91433bf77fc6d7e48b4b048fa3872524ee2b3c36..7dfdae48674298f2af1d03ce9945f48e7ad95c5f 100644
+--- a/crates/nimbra-core/src/sending.rs
++++ b/crates/nimbra-core/src/sending.rs
+@@ -42,6 +42,8 @@ pub enum Stage {
+ 
+ #[derive(Serialize, Deserialize)]
+ struct Record {
++    #[serde(default)]
++    owner: Option<DeliveryOwner>,
+     stage: Stage,
+     mail: QueuedMail,
+ }
+@@ -49,6 +51,8 @@ struct Record {
+ /// A `Record` as it is written, from what a job holds.
+ #[derive(Serialize)]
+ struct Written<'a> {
++    #[serde(skip_serializing_if = "Option::is_none")]
++    owner: &'a Option<DeliveryOwner>,
+     stage: Stage,
+     mail: WrittenMail<'a>,
+ }
+@@ -82,11 +86,79 @@ impl State {
+     }
+ }
+ 
++/// The workspace and provider are part of the authority even for a native
++/// mailbox retained across profile changes. Older servers only identify the grant.
++#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
++pub struct DeliveryOwner {
++    pub project: String,
++    pub user: String,
++    pub provider: String,
++    pub grant: String,
++    pub subject: Option<String>,
++}
++
++impl DeliveryOwner {
++    pub fn same(left: Option<&Self>, right: Option<&Self>) -> bool {
++        match (left, right) {
++            (Some(a), Some(b)) => {
++                a.project == b.project
++                    && a.user == b.user
++                    && a.provider == b.provider
++                    && match (&a.subject, &b.subject) {
++                        (Some(a), Some(b)) => a == b,
++                        _ => a.grant == b.grant,
++                    }
++            }
++            (None, None) => true,
++            _ => false,
++        }
++    }
++}
++
++/// The authorized provider for one native mailbox. A held job takes a snapshot
++/// when it claims delivery, so reconnecting does not replace its durable record.
++#[derive(Clone, Default)]
++pub struct DeliveryClient {
++    owner: Option<DeliveryOwner>,
++    client: Arc<Mutex<Option<Arc<mail::Client>>>>,
++}
++
++impl DeliveryClient {
++    pub fn scoped(owner: Option<DeliveryOwner>, client: Option<Arc<mail::Client>>) -> Self {
++        Self {
++            owner,
++            client: Arc::new(Mutex::new(client)),
++        }
++    }
++
++    pub fn accepts(&self, owner: Option<&DeliveryOwner>) -> bool {
++        DeliveryOwner::same(self.owner.as_ref(), owner)
++    }
++
++    pub fn replace(&self, client: Option<Arc<mail::Client>>) {
++        *self.client.lock().unwrap_or_else(PoisonError::into_inner) = client;
++    }
++
++    pub(crate) fn current(&self) -> Option<Arc<mail::Client>> {
++        self.client
++            .lock()
++            .unwrap_or_else(PoisonError::into_inner)
++            .clone()
++    }
++}
++
++impl From<Arc<mail::Client>> for DeliveryClient {
++    fn from(client: Arc<mail::Client>) -> Self {
++        Self::scoped(None, Some(client))
++    }
++}
++
+ pub struct Job {
+     pub account: String,
+     /// The composer it came from; none for one found at launch.
+     pub composer: Option<u64>,
+-    client: Arc<mail::Client>,
++    client: DeliveryClient,
++    record_owner: Option<DeliveryOwner>,
+     name: String,
+     /// It is on disk.
+     kept: AtomicBool,
+@@ -106,10 +178,21 @@ impl Job {
+         client: Arc<mail::Client>,
+         store: Option<Arc<Store>>,
+         mail: QueuedMail,
++    ) -> anyhow::Result<Arc<Self>> {
++        Self::with_delivery(account, composer, client.into(), store, mail)
++    }
++
++    pub fn with_delivery(
++        account: String,
++        composer: u64,
++        client: DeliveryClient,
++        store: Option<Arc<Store>>,
++        mail: QueuedMail,
+     ) -> anyhow::Result<Arc<Self>> {
+         Ok(Arc::new(Self {
+             account,
+             composer: Some(composer),
++            record_owner: client.owner.clone(),
+             client,
+             name: format!("{RECORD}{}", mail::random_hex(8)?),
+             kept: AtomicBool::new(false),
+@@ -128,7 +211,19 @@ impl Job {
+         mail: QueuedMail,
+         stage: Stage,
+     ) -> anyhow::Result<Arc<Self>> {
+-        let job = Job::new(account, composer, client, store, mail)?;
++        Self::checkpoint(account, composer, client.into(), store, mail, stage)
++    }
++
++    /// Keep a local draft even when there is no provider to save it remotely.
++    pub fn checkpoint(
++        account: String,
++        composer: u64,
++        client: DeliveryClient,
++        store: Option<Arc<Store>>,
++        mail: QueuedMail,
++        stage: Stage,
++    ) -> anyhow::Result<Arc<Self>> {
++        let job = Job::with_delivery(account, composer, client, store, mail)?;
+         job.state().stage = stage;
+         Ok(job)
+     }
+@@ -156,19 +251,56 @@ impl Job {
+         client: &Arc<mail::Client>,
+         store: &Arc<Store>,
+     ) -> Vec<Arc<Self>> {
++        Self::recover(account, client.clone().into(), store, false)
++    }
++
++    pub fn recover(
++        account: &str,
++        client: DeliveryClient,
++        store: &Arc<Store>,
++        drafts_only: bool,
++    ) -> Vec<Arc<Self>> {
++        #[derive(Deserialize)]
++        struct Header {
++            #[serde(default)]
++            owner: Option<DeliveryOwner>,
++            stage: Stage,
++        }
++        let writing = |stage| matches!(stage, Stage::Writing | Stage::Unscheduled);
+         let mut found = Vec::new();
+         for name in store.names(RECORD) {
++            // Do not temporarily take another owner's claim while it is reopening its store.
++            let eligible = |owner: Option<&DeliveryOwner>, stage| {
++                client.accepts(owner) && (!drafts_only || writing(stage))
++            };
++            if !store
++                .load::<Header>(&name)
++                .is_some_and(|h| eligible(h.owner.as_ref(), h.stage))
++            {
++                continue;
++            }
+             let Some(claim) = store.claim(&name) else {
+                 continue; // being looked after
+             };
+             let Some(record) = store.load::<Record>(&name) else {
+                 continue;
+             };
++            if !eligible(record.owner.as_ref(), record.stage) {
++                continue;
++            }
+             let mut state = State::new(record.stage, record.mail, Some(store.clone()));
+             state.claim = Some(claim);
+             found.push(Arc::new(Self {
+                 account: account.to_string(),
+                 composer: None,
++                // A verified rotation may supply a newer grant. A legacy listing
++                // can authenticate the existing grant but cannot erase its subject.
++                record_owner: client
++                    .owner
++                    .as_ref()
++                    .filter(|o| o.subject.is_some())
++                    .cloned()
++                    .or(record.owner),
+                 client: client.clone(),
+                 name,
+                 kept: AtomicBool::new(true),
+@@ -239,6 +371,7 @@ impl Job {
+             (state.stage, state.draft_id.clone(), state.outgoing.clone())
+         };
+         let written = Written {
++            owner: &self.record_owner,
+             stage,
+             mail: WrittenMail {
+                 draft_id: &draft_id,
+@@ -284,19 +417,25 @@ impl Job {
+ 
+     /// Sends it, once however often it is called: `None` if it was not waiting. Blocking.
+     pub fn send(&self) -> Option<anyhow::Result<()>> {
+-        {
++        let client = {
+             let mut state = self.state();
+             if state.stage != Stage::Held {
+                 return None;
+             }
++            let Some(client) = self.client.current() else {
++                drop(state);
++                self.keep();
++                return Some(Err(mail::Offline.into()));
++            };
+             state.stage = Stage::Out;
+-        }
++            client
++        };
+         // On disk as possibly sent before the request leaves.
+         self.write();
+         let (draft_id, outgoing) = self.mail();
+         let result = match &draft_id {
+-            Some(id) => self.client.send_draft(id, &outgoing),
+-            None => self.client.send_message(&outgoing),
++            Some(id) => client.send_draft(id, &outgoing),
++            None => client.send_message(&outgoing),
+         };
+         let mut state = self.state();
+         if state.stage == Stage::Out {
+@@ -331,6 +470,7 @@ impl Job {
+         let (draft_id, outgoing) = self.mail();
+         let id = self
+             .client
++            .current()?
+             .keep_as_draft(draft_id.as_deref(), &outgoing)
+             .ok()?
+             .id;
+@@ -343,9 +483,10 @@ impl Job {
+     pub fn discard(&self) -> bool {
+         let deleted = match self.mail().0 {
+             None => true,
+-            Some(id) => match self.client.delete_draft(&id) {
+-                Ok(()) => true,
+-                Err(error) => mail::is_gone(&error),
++            Some(id) => match self.client.current().map(|client| client.delete_draft(&id)) {
++                Some(Ok(())) => true,
++                Some(Err(error)) => mail::is_gone(&error),
++                None => false,
+             },
+         };
+         if deleted {
+diff --git a/crates/nimbra-core/src/snooze.rs b/crates/nimbra-core/src/snooze.rs
+index 267defd755f26be564585be689e99cd0b67dad66..4c617f4c9f99d10449b6efa496894e8d5bf7f9fa 100644
+--- a/crates/nimbra-core/src/snooze.rs
++++ b/crates/nimbra-core/src/snooze.rs
+@@ -145,6 +145,18 @@ pub fn carry_out_due<G>(
+     store: &Store,
+     connected: &HashMap<String, Arc<mail::Client>>,
+     working: impl Fn() -> G,
++) -> Vec<Snooze> {
++    carry_out_due_with(account, store, connected, working, |item, client| {
++        crate::scheduled::send(store, client, &item.draft_id);
++    })
++}
++
++pub fn carry_out_due_with<G>(
++    account: &str,
++    store: &Store,
++    connected: &HashMap<String, Arc<mail::Client>>,
++    working: impl Fn() -> G,
++    deliver: impl Fn(&crate::scheduled::Scheduled, &mail::Client),
+ ) -> Vec<Snooze> {
+     let now = chrono::Utc::now().timestamp_millis();
+     let mut back = Vec::new();
+@@ -164,7 +176,7 @@ pub fn carry_out_due<G>(
+         }
+         if let Some(client) = client_of(item.account.as_deref()) {
+             let _working = working();
+-            crate::scheduled::send(store, &**client, &item.draft_id);
++            deliver(&item, &**client);
+         }
+     }
+     back
+diff --git a/crates/nimbra-ffi/src/sending.rs b/crates/nimbra-ffi/src/sending.rs
+index e5395caf704d25a4be32b4db1caf84d806b850e2..81be6eac58f3c3cd4df6eab55599d84abe294f8b 100644
+--- a/crates/nimbra-ffi/src/sending.rs
++++ b/crates/nimbra-ffi/src/sending.rs
+@@ -284,6 +284,7 @@ impl Engine {
+         let open = self.connect(&account_id)?;
+         let draft_id = open.client.save_draft(draft_id.as_deref(), &outgoing)?.id;
+         let item = scheduled::Scheduled {
++            owner: None,
+             draft_id,
+             at_ms,
+             subject: outgoing.subject.clone(),

@@ -16,6 +16,8 @@ pub struct Mailbox {
     pub id: String,
     pub provider: String,
     pub email: String,
+    /// Profile- and provider-scoped identity, present on brokers that support relinking.
+    pub identity: Option<String>,
 }
 
 #[derive(Clone)]
@@ -35,6 +37,13 @@ struct Session {
     tokens: HashMap<(String, &'static str), Access>,
     allowed: HashSet<String>,
     suppressed: HashSet<String>,
+}
+
+/// A list verified by the broker, waiting for the host's session/operation check.
+pub struct VerifiedMailboxes {
+    session: BrokerSession,
+    generation: u64,
+    mailboxes: Vec<Mailbox>,
 }
 
 #[derive(Deserialize)]
@@ -122,14 +131,18 @@ impl BrokerSession {
 
     /// Blocking. No provider token is requested while listing accounts.
     pub fn list(&self) -> Result<Vec<Mailbox>> {
-        self.fetch_list(None)
+        self.fetch_list(None)?.activate()
     }
 
     pub fn list_for_user(&self, user: &str) -> Result<Vec<Mailbox>> {
+        self.read_for_user(user)?.activate()
+    }
+
+    pub fn read_for_user(&self, user: &str) -> Result<VerifiedMailboxes> {
         self.fetch_list(Some(user))
     }
 
-    fn fetch_list(&self, user: Option<&str>) -> Result<Vec<Mailbox>> {
+    fn fetch_list(&self, user: Option<&str>) -> Result<VerifiedMailboxes> {
         #[derive(Deserialize)]
         struct List {
             user_id: String,
@@ -150,22 +163,11 @@ impl BrokerSession {
         for mailbox in &result.mailboxes {
             mailbox.account()?;
         }
-        let mut state = locked(&self.0.session);
-        ensure!(
-            state.generation == generation,
-            "The Nimbra session changed."
-        );
-        state.allowed = result
-            .mailboxes
-            .iter()
-            .filter(|mailbox| !state.suppressed.contains(&mailbox.id))
-            .map(|mailbox| mailbox.id.clone())
-            .collect();
-        let Session {
-            allowed, tokens, ..
-        } = &mut *state;
-        tokens.retain(|(id, _), _| allowed.contains(id));
-        Ok(result.mailboxes)
+        Ok(VerifiedMailboxes {
+            session: self.clone(),
+            generation,
+            mailboxes: result.mailboxes,
+        })
     }
 
     /// Invalidate existing sources too, including a provider request already in flight.
@@ -238,7 +240,44 @@ impl std::fmt::Display for SessionUnavailable {
 }
 impl std::error::Error for SessionUnavailable {}
 
+impl VerifiedMailboxes {
+    pub fn activate(self) -> Result<Vec<Mailbox>> {
+        let mut state = locked(&self.session.0.session);
+        ensure!(
+            state.generation == self.generation,
+            "The Nimbra session changed."
+        );
+        state.allowed = self
+            .mailboxes
+            .iter()
+            .filter(|mailbox| !state.suppressed.contains(&mailbox.id))
+            .map(|mailbox| mailbox.id.clone())
+            .collect();
+        let Session {
+            allowed, tokens, ..
+        } = &mut *state;
+        tokens.retain(|(id, _), _| allowed.contains(id));
+        Ok(self.mailboxes)
+    }
+}
+
 impl Mailbox {
+    pub fn provider_identity(&self) -> Option<&str> {
+        self.identity.as_deref().filter(|id| {
+            id.len() == 43
+                && id
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+        })
+    }
+
+    pub fn same_provider_identity(&self, other: &Self) -> bool {
+        self.provider == other.provider
+            && self
+                .provider_identity()
+                .is_some_and(|id| Some(id) == other.provider_identity())
+    }
+
     pub fn account(&self) -> Result<AccountRef> {
         broker::account(
             broker::local_id(&self.id)?,
@@ -246,6 +285,21 @@ impl Mailbox {
             &self.provider,
         )
     }
+}
+
+#[derive(Debug)]
+struct DeniedGrant(String);
+
+impl std::fmt::Display for DeniedGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The workspace mailbox requires authorization.")
+    }
+}
+
+pub fn denied_grant(error: &anyhow::Error) -> Option<&str> {
+    error
+        .downcast_ref::<DeniedGrant>()
+        .map(|grant| grant.0.as_str())
 }
 
 struct Source {
@@ -261,13 +315,16 @@ impl broker::AccessSource for Source {
             broker::Audience::Profile => "profile",
         };
         let key = (self.id.clone(), audience);
-        let signed_out = || mail::SignedOut {
-            account: self.local_id.clone(),
+        let signed_out = || {
+            anyhow!(mail::SignedOut {
+                account: self.local_id.clone()
+            })
+            .context(DeniedGrant(self.id.clone()))
         };
         let (bearer, generation, previous) = {
             let state = locked(&self.session.0.session);
             if !state.allowed.contains(&self.id) {
-                return Err(signed_out().into());
+                return Err(signed_out());
             }
             let bearer = state.bearer.as_ref().ok_or_else(signed_out)?;
             let previous = state.tokens.get(&key);
@@ -282,7 +339,7 @@ impl broker::AccessSource for Source {
         let force = previous.as_ref().is_some_and(|access| access.rejected);
         let reply: AccessReply = self.session.call(&bearer, json!({
             "action": "mailboxes.access", "id": self.id, "audience": audience, "force": force,
-        }), timeout).map_err(|error| if error.is::<SessionUnavailable>() { anyhow!(signed_out()) } else { error })?;
+        }), timeout).map_err(|error| if error.is::<SessionUnavailable>() { signed_out() } else { error })?;
         let reply = Access {
             rejected: false,
             token: Zeroizing::new(reply.access_token),
@@ -297,7 +354,7 @@ impl broker::AccessSource for Source {
         );
         let mut state = locked(&self.session.0.session);
         if state.generation != generation || !state.allowed.contains(&self.id) {
-            return Err(signed_out().into());
+            return Err(signed_out());
         }
         let current = state.tokens.get(&key);
         if current != previous.as_ref() {
@@ -337,6 +394,38 @@ mod tests {
     use std::io::{BufRead as _, BufReader, Write as _};
     use std::net::TcpListener;
     use std::sync::mpsc;
+
+    #[test]
+    fn verified_mailbox_lists_change_permissions_only_on_current_session_activation() -> Result<()>
+    {
+        let session = BrokerSession::new("https://fixture.invalid", "sb_publishable_fixture")?;
+        session.set_session(Some("fixture-one".into()))?;
+        let snapshot = |id: &str| VerifiedMailboxes {
+            session: session.clone(),
+            generation: locked(&session.0.session).generation,
+            mailboxes: vec![Mailbox {
+                id: id.into(),
+                provider: "google".into(),
+                email: "test@example.invalid".into(),
+                identity: None,
+            }],
+        };
+        snapshot("old").activate()?;
+        let discarded = snapshot("old");
+        let replacement = snapshot("new");
+        assert!(locked(&session.0.session).allowed.contains("old"));
+        replacement.activate()?;
+        drop(discarded); // Obsolete list rejected by the host epoch check.
+        assert_eq!(
+            locked(&session.0.session).allowed,
+            HashSet::from(["new".into()])
+        );
+        let late = snapshot("new");
+        session.set_session(None)?;
+        assert!(late.activate().is_err());
+        assert!(locked(&session.0.session).allowed.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn a_session_change_revokes_cached_access_for_existing_connections() -> Result<()> {

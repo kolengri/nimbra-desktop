@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const source = 'git+https://github.com/nimbra-mail/core?tag=v0.1.21#ba67f692c82c958074f6075b054f6a9e1f3e79a3';
 // SHA-256 of the sorted {path: sha256(bytes)} map from the pinned, patched crate plus LICENSE.
-const treeDigest = '618dbcb90e670f6798b6274c1712a0ba1702f21f9c25c5e8a38b7c586926fd03';
+const treeDigest = 'a0a09fad97af6c85f8806e23b7de4ad7bee8f469542ad3cf498892356e76f4ff';
 const fixMode = 'Run scripts/local-core.sh off, then verify the pinned Cargo.lock before packaging.';
 const prepare = 'Run mail-oauth/prepare-core.sh desktop to prepare the pinned source.';
 const sha256 = value => createHash('sha256').update(value).digest('hex');

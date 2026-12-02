@@ -38,6 +38,7 @@ const FILES_PAD: f32 = 12.;
 pub(super) struct Composer {
     /// Tells composers apart while one is still finishing in the background.
     pub(super) serial: u64,
+    pub(super) closed_owner: Option<crate::sending::DeliveryOwner>,
     pub(super) to: Entity<TextInput>,
     pub(super) cc: Entity<TextInput>,
     pub(super) bcc: Entity<TextInput>,
@@ -600,6 +601,7 @@ impl Nimbra {
         let (bcc, s5) = self.new_field(Field::Bcc, "", cx);
         self.composer_serial += 1;
         let mut composer = Composer {
+            closed_owner: None,
             serial: self.composer_serial,
             to,
             cc,
@@ -1532,7 +1534,7 @@ impl Nimbra {
                 };
                 let (_, composer) = self.closed_drafts.remove(pos);
                 let serial = composer.serial;
-                self.parked.push((Parked::Closing, composer));
+                self.park_closing(composer);
                 serial
             }
         };
@@ -2123,6 +2125,15 @@ impl Nimbra {
             .parked
             .iter()
             .any(|(kind, c)| c.serial == serial && matches!(kind, Parked::Closing));
+        if closing {
+            let account = from.as_deref().unwrap_or(&self.account_id);
+            let owner = self.delivery_owner(account, Some(&client));
+            if self.composer_mut(serial).is_some_and(|c| {
+                !crate::sending::DeliveryOwner::same(c.closed_owner.as_ref(), owner.as_ref())
+            }) {
+                return;
+            }
+        }
         if (explicit || closing) && self.composer_mut(serial).is_some_and(|c| !c.sending) {
             self.show_in_drafts(serial, cx);
         }
@@ -2302,6 +2313,7 @@ impl Nimbra {
                     if let Some(draft_id) = composer.draft_id.clone() {
                         let subject = composer.subject.read(cx).text();
                         let item = Scheduled {
+                            owner: composer.closed_owner.clone(),
                             draft_id,
                             at_ms: at,
                             subject,
@@ -2550,6 +2562,13 @@ impl Nimbra {
         }
     }
 
+    pub(super) fn park_closing(&mut self, mut composer: Composer) {
+        let account = composer.account.as_deref().unwrap_or(&self.account_id);
+        composer.closed_owner =
+            self.delivery_owner(account, self.client_for(Some(account)).as_ref());
+        self.parked.push((Parked::Closing, composer));
+    }
+
     /// Closes the composer. Its last edits are still saved to Drafts.
     pub(super) fn close_compose(&mut self, cx: &mut Context<Self>) {
         self.compose_ask = false;
@@ -2560,15 +2579,16 @@ impl Nimbra {
         self.composer_gone(cx);
         composer.suggest = None;
         let unsaved = composer.saving || (composer.dirty() && composer.has_content(cx));
-        if self.connection.is_some() && unsaved {
+        let account = composer.account.as_deref().unwrap_or(&self.account_id);
+        if unsaved && !self.is_demo() && self.keeps(account) {
             let serial = composer.serial;
-            self.parked.push((Parked::Closing, composer));
+            self.park_closing(composer);
             self.save_composer(serial, false, cx);
         } else if composer.draft_id.is_some() && composer.listed_as.is_none() {
             // Saved already (as typing paused): in Drafts now all the same, its composer
             // kept for Edit draft on that row until Drafts is listed again.
             let serial = composer.serial;
-            self.parked.push((Parked::Closing, composer));
+            self.park_closing(composer);
             self.show_in_drafts(serial, cx);
             if let Some(pos) = self.parked.iter().position(|(_, c)| c.serial == serial) {
                 let (_, composer) = self.parked.remove(pos);
@@ -2587,7 +2607,7 @@ impl Nimbra {
             // A draft from Drafts, its edits saved as typing paused: its row there still
             // has what it had when it was opened. Brought up to date, and read again.
             let serial = composer.serial;
-            self.parked.push((Parked::Closing, composer));
+            self.park_closing(composer);
             self.show_in_drafts(serial, cx);
             self.parked.retain(|(_, c)| c.serial != serial);
             if self.mailbox.base() == View::Drafts {

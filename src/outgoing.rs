@@ -23,6 +23,79 @@ impl Nimbra {
         self.retry_gen += 1;
     }
 
+    pub(super) fn delivery_for(
+        &mut self,
+        account: &str,
+        client: Arc<mail::Client>,
+    ) -> DeliveryClient {
+        let owner = self.delivery_owner(account, Some(&client));
+        let delivery = self.delivery_clients.entry(account.to_owned()).or_default();
+        if !delivery.accepts(owner.as_ref()) {
+            delivery.replace(None);
+            *delivery = DeliveryClient::scoped(owner, None);
+        }
+        delivery.replace(Some(client));
+        delivery.clone()
+    }
+
+    pub(super) fn delivery_owner(
+        &self,
+        account: &str,
+        client: Option<&Arc<mail::Client>>,
+    ) -> Option<crate::sending::DeliveryOwner> {
+        let grant = self.broker_grants.get(account)?;
+        if grant.kind == broker_local::Connection::Direct
+            || client.is_some_and(|c| {
+                !self
+                    .broker_accounts
+                    .get(account)
+                    .is_some_and(|mounted| Arc::ptr_eq(c, mounted))
+            })
+        {
+            return None;
+        }
+        Some(grant.owner(self.broker_user.as_deref()?))
+    }
+
+    fn checkpoint_client(&self, account: &str) -> DeliveryClient {
+        let client = self.client_for(Some(account));
+        DeliveryClient::scoped(self.delivery_owner(account, client.as_ref()), client)
+    }
+
+    /// Reconnecting a retained store also recovers writing left by a previous
+    /// process. Saving a draft retains its encrypted record until the provider accepts it.
+    pub(super) fn recover_broker_drafts(
+        &mut self,
+        account: String,
+        store: Arc<crate::store::Store>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.broker_accounts.get(&account).cloned() else {
+            return;
+        };
+        let closing: Vec<_> = self
+            .parked
+            .iter()
+            .filter(|(kind, composer)| {
+                *kind == Parked::Closing
+                    && !composer.saving
+                    && composer.account.as_deref().unwrap_or(&self.account_id) == account
+            })
+            .map(|(_, composer)| composer.serial)
+            .collect();
+        for serial in closing {
+            self.save_composer(serial, false, cx);
+        }
+        let delivery = self.delivery_for(&account, client);
+        cx.background_executor()
+            .spawn(async move {
+                for job in Job::recover(&account, delivery, &store, true) {
+                    job.to_drafts();
+                }
+            })
+            .detach();
+    }
+
     /// The shown account's messages that wait for the connection.
     pub(super) fn waiting_mail(&self) -> impl Iterator<Item = &Arc<Job>> {
         self.queue
@@ -472,6 +545,9 @@ impl Nimbra {
 
     /// Forgets an account's unsent mail: whoever signs in next must not send it.
     pub(super) fn abandon_sends(&mut self, account: &str) {
+        if let Some(client) = self.delivery_clients.remove(account) {
+            client.replace(None);
+        }
         self.queue.retain(|job| job.account != account);
         self.stranded.retain(|job| job.account != account);
         self.homeless.remove(account);
@@ -646,7 +722,11 @@ impl Nimbra {
             .filter(|(kind, _)| *kind == Parked::Closing)
             .map(|(_, composer)| composer);
         let mut unfinished = Vec::new();
-        for composer in self.composers().chain(closing) {
+        for (composer, closed) in self
+            .composers()
+            .map(|c| (c, false))
+            .chain(closing.map(|c| (c, true)))
+        {
             let at = match composer.after_save {
                 Some(After::Schedule(at)) => Some(at),
                 _ => None,
@@ -656,13 +736,28 @@ impl Nimbra {
                 continue;
             }
             let account = composer.account.clone().unwrap_or(self.account_id.clone());
-            let client = self.client_for(composer.account.as_deref());
-            let Some(client) = client.filter(|_| self.keeps(&account)) else {
+            if !self.keeps(&account) {
                 continue;
+            }
+            let client = if closed {
+                let client = self.client_for(Some(&account));
+                let current = self.delivery_owner(&account, client.as_ref());
+                DeliveryClient::scoped(
+                    composer.closed_owner.clone(),
+                    client.filter(|_| {
+                        crate::sending::DeliveryOwner::same(
+                            composer.closed_owner.as_ref(),
+                            current.as_ref(),
+                        )
+                    }),
+                )
+            } else {
+                self.checkpoint_client(&account)
             };
             let outgoing = composer.outgoing(cx);
             let later = at.map(|at_ms| {
                 let item = Scheduled {
+                    owner: composer.closed_owner.clone(),
                     draft_id: String::new(), // known once it is saved
                     at_ms,
                     subject: outgoing.subject.clone(),
@@ -679,7 +774,7 @@ impl Nimbra {
                 outgoing,
             };
             let store = self.store_of(&account);
-            match Job::unfinished(account, composer.serial, client, store, mail, stage) {
+            match Job::checkpoint(account, composer.serial, client, store, mail, stage) {
                 Ok(job) => unfinished.push(leaving::Unfinished {
                     job,
                     edits: composer.edits,
@@ -696,16 +791,16 @@ impl Nimbra {
                 continue;
             }
             let account = composer.account.clone().unwrap_or(self.account_id.clone());
-            let client = self.client_for(composer.account.as_deref());
-            let Some(client) = client.filter(|_| self.keeps(&account)) else {
+            if !self.keeps(&account) {
                 continue;
-            };
+            }
+            let client = self.checkpoint_client(&account);
             let mail = QueuedMail {
                 draft_id: composer.draft_id.clone(),
                 outgoing: composer.outgoing(cx),
             };
             let store = self.store_of(&account);
-            match Job::unfinished(
+            match Job::checkpoint(
                 account,
                 composer.serial,
                 client,
@@ -822,7 +917,7 @@ impl Nimbra {
         composer.suggest = None;
         composer.after_save = Some(After::Schedule(at));
         let (serial, saving) = (composer.serial, composer.saving);
-        self.parked.push((Parked::Closing, composer));
+        self.park_closing(composer);
         if !saving {
             self.save_composer(serial, true, cx);
         }
@@ -975,16 +1070,25 @@ impl Nimbra {
             let Some(client) = self.client_for(item.account.as_deref()) else {
                 continue;
             };
+            let account = item
+                .account
+                .as_deref()
+                .unwrap_or(&self.account_id)
+                .to_owned();
+            let delivery = self.delivery_for(&account, client);
+            if !delivery.accepts(item.owner.as_ref()) {
+                continue;
+            }
             self.sending_scheduled.insert(item.draft_id.clone());
             let (owner, store) = (self.account_id.clone(), store.clone());
             let working = self.writes.begin();
             cx.spawn(async move |this, cx| {
-                let id = item.draft_id.clone();
+                let expected = item.clone();
                 let outcome = cx
                     .background_executor()
                     .spawn(async move {
                         let _working = working;
-                        scheduled::send(&store, &*client, &id)
+                        scheduled::send_authorized(&store, &delivery, &expected)
                     })
                     .await;
                 this.update(cx, |this, cx| {
@@ -1023,6 +1127,7 @@ impl Nimbra {
         let from = self.compose.as_ref().and_then(|c| c.account.clone());
         let client = self.client_for(from.as_deref());
         let account = from.unwrap_or_else(|| self.account_id.clone());
+        let client = client.map(|client| self.delivery_for(&account, client));
         let store = self.store.clone().filter(|_| account == self.account_id);
         let Some(composer) = &mut self.compose else {
             return;
@@ -1063,7 +1168,7 @@ impl Nimbra {
             draft_id: composer.draft_id.clone(),
             outgoing,
         };
-        let job = match Job::new(account, composer.serial, client, store, mail) {
+        let job = match Job::with_delivery(account, composer.serial, client, store, mail) {
             Ok(job) => job,
             Err(error) => {
                 composer.error = Some(format!("Not sent: {error}").into());

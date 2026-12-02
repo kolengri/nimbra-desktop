@@ -148,7 +148,6 @@ type Database = {
     };
   };
 };
-const fields = "id,provider,email";
 const accountBinding = (
   row: Pick<Mailbox, "user_id" | "provider" | "subject_hash">,
 ) =>
@@ -647,17 +646,30 @@ export async function runAction(
 ) {
   const user = caller.caller;
   switch (data.action) {
-    case "mailboxes.list":
+    case "mailboxes.list": {
+      const rows = stored(
+        await store.db.from("mail_oauth_accounts")
+          .select("id,provider,email,subject_hash").eq("user_id", user).order(
+            "id",
+          ),
+      );
+      if (!rows) throw new Error("Mail storage returned no mailbox list.");
       return {
         user_id: user,
         oauthAvailable: oauthAvailability("mail"),
-        mailboxes: stored(
-          await store.db.from("mail_oauth_accounts").select(fields).eq(
-            "user_id",
-            user,
-          ).order("id"),
+        mailboxes: await Promise.all(
+          rows.map(async ({ id, provider, email, subject_hash }) => ({
+            id,
+            provider,
+            email,
+            // Stable across relinks within this profile and provider.
+            identity: await digest(
+              accountBinding({ user_id: user, provider, subject_hash }),
+            ),
+          })),
         ),
       };
+    }
     case "oauth.begin":
       if (!opaque(data.proof)) {
         throw invalid("Start the connection again from this device.");
