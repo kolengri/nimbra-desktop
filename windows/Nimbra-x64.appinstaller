@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<AppInstaller xmlns="http://schemas.microsoft.com/appx/appinstaller/2021" Version="0.0.0.0" Uri="">
+  <MainPackage Name="" Publisher="" Version="" ProcessorArchitecture="" Uri="" />
+  <UpdateSettings>
+    <OnLaunch HoursBetweenUpdateChecks="4" />
+    <AutomaticBackgroundTask />
+  </UpdateSettings>
+</AppInstaller>

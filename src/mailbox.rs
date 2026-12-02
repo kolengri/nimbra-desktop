@@ -871,6 +871,11 @@ impl Nimbra {
             crate::notify::show("test", "Nimbra", "Notifications are working.", true);
         }
         self.connect_others(cx);
+        let account = self.account_id.clone();
+        let connection = self.connection.clone().map(|client| {
+            let delivery = self.delivery_for(&account, client.clone());
+            (client, delivery)
+        });
         if self.store.is_some() {
             self.refresh(cx);
             return;
@@ -879,9 +884,7 @@ impl Nimbra {
         let view_record = self.record_for(view);
         let kept_label = self.kept_label(view);
         let window = kept::window_of(&self.settings);
-        let account = self.account_id.clone();
         let generation = self.account_gen;
-        let client = self.connection.clone();
         let reading = self.read_keychain(cx);
         cx.spawn(async move |this, cx| {
             let opened = cx
@@ -922,10 +925,8 @@ impl Nimbra {
                     let later = scheduled::list(&store);
                     let snoozed: Vec<Snooze> =
                         store.load(nimbra_core::snooze::LIST).unwrap_or_default();
-                    if let Some(client) = &client {
+                    let unsent = connection.map_or_else(Vec::new, |(client, delivery)| {
                         client.keep_rows_in(&store);
-                    }
-                    let unsent = client.map_or_else(Vec::new, |client| {
                         if let Some(mut older) = store.load::<Outbox>("outbox")
                             && !older.mail.is_empty()
                         {
@@ -941,7 +942,7 @@ impl Nimbra {
                                 eprintln!("nimbra: could not move the offline queue over");
                             }
                         }
-                        Job::left_behind(&account, &client, &store)
+                        Job::recover(&account, delivery, &store, false)
                     });
                     anyhow::Ok((store, saved, (mails, next, db), unsent, later, snoozed))
                 })
@@ -1685,7 +1686,7 @@ impl Nimbra {
                     })
                     .unwrap_or(EVERY);
                 crate::integration::pause(cx.background_executor().timer(wait)).await;
-                let Ok((others, connected, writes)) = this.update(cx, |this, _| {
+                let Ok((others, connected, deliveries, writes)) = this.update(cx, |this, _| {
                     let others = this
                         .others
                         .iter()
@@ -1696,7 +1697,11 @@ impl Nimbra {
                     if let Some(client) = &this.connection {
                         connected.insert(this.account_id.clone(), client.clone());
                     }
-                    (others, connected, this.writes.clone())
+                    let deliveries: HashMap<_, _> = connected
+                        .iter()
+                        .map(|(id, client)| (id.clone(), this.delivery_for(id, client.clone())))
+                        .collect();
+                    (others, connected, deliveries, this.writes.clone())
                 }) else {
                     break; // the window is gone
                 };
@@ -1707,6 +1712,7 @@ impl Nimbra {
                     let from = feeds.get(&id).cloned();
                     let account = id.clone();
                     let connected = connected.clone();
+                    let deliveries = deliveries.clone();
                     let writes = writes.clone();
                     // Opened when it was connected. Opening it here could wait on a question
                     // from the keychain, and hold up every account's checks with it.
@@ -1763,11 +1769,18 @@ impl Nimbra {
                             let (summaries, extra) = (news.named, news.more);
                             // Snoozes and scheduled sends kept with this account.
                             let woken = store.as_ref().map_or_else(Vec::new, |store| {
-                                nimbra_core::snooze::carry_out_due(
+                                nimbra_core::snooze::carry_out_due_with(
                                     &account,
                                     store,
                                     &connected,
                                     || writes.begin(),
+                                    |item, _| {
+                                        if let Some(delivery) = deliveries
+                                            .get(item.account.as_ref().unwrap_or(&account))
+                                        {
+                                            scheduled::send_authorized(store, delivery, item);
+                                        }
+                                    },
                                 )
                             });
                             anyhow::Ok((at, summaries, extra, changed, unread, woken, rows, faces))
@@ -2137,7 +2150,7 @@ impl Nimbra {
             asked: accounts.len(),
             answered: 0,
             failed: 0,
-            first_error: None,
+            errors: accounts::ListingErrors::default(),
             listed: false,
         };
         cx.spawn(async move |this, cx| {
@@ -2233,28 +2246,33 @@ impl Nimbra {
         }
         for (id, result) in results {
             listing.answered += 1;
-            if result.is_ok() {
-                self.every_reached
-                    .entry(view)
-                    .or_default()
-                    .insert(id.clone());
+            let (part, counts) = match result {
+                Ok(listed) => listed,
+                Err(error) => {
+                    listing.failed += 1;
+                    listing.errors.record(
+                        error,
+                        &self.account_id,
+                        &self.broker_grants,
+                        &self.broker_accounts,
+                    );
+                    continue;
+                }
+            };
+            self.every_reached
+                .entry(view)
+                .or_default()
+                .insert(id.clone());
+            if self.tally.fresh(&id, listing.stamp) {
+                crate::tally::keep(
+                    &self.account_id,
+                    &id,
+                    counts,
+                    &mut self.counts,
+                    &mut self.account_counts,
+                );
             }
-            parts.push((
-                id.clone(),
-                result.map(|(part, counts)| {
-                    // Not over a change made here since it was asked.
-                    if self.tally.fresh(&id, listing.stamp) {
-                        crate::tally::keep(
-                            &self.account_id,
-                            &id,
-                            counts,
-                            &mut self.counts,
-                            &mut self.account_counts,
-                        );
-                    }
-                    part
-                }),
-            ));
+            parts.push((id, Ok(part)));
         }
         // The check runs (and its line shows) until the last account has answered.
         let done = listing.answered >= listing.asked;
@@ -2273,13 +2291,8 @@ impl Nimbra {
             rows,
             pages,
             unread,
-            failed,
-            first_error,
+            ..
         } = listing::all_inboxes(parts);
-        listing.failed += failed;
-        if listing.first_error.is_none() {
-            listing.first_error = first_error;
-        }
         // Nothing to show yet, and more to come: the list keeps loading.
         if !done && !listing.listed && rows.is_empty() {
             return true;
@@ -2313,9 +2326,8 @@ impl Nimbra {
         if done {
             // Some accounts asking to slow down, in the background: said like the rest only
             // once it keeps happening.
-            let busy = listing.first_error.as_ref().is_some_and(kept::is_busy);
             if listing.failed == listing.asked
-                && let Some(error) = listing.first_error.take()
+                && let Some(error) = listing.errors.all_failed.take()
             {
                 self.check_failed(shown, error, cx);
                 return false;
@@ -2323,7 +2335,7 @@ impl Nimbra {
             quiet = if listing.failed == 0 {
                 self.check_failures = 0;
                 false
-            } else if busy {
+            } else if listing.errors.first_was_busy {
                 self.check_failures += 1;
                 let quiet = kept::quiet_failure(true);
                 if !quiet {
@@ -3317,9 +3329,8 @@ struct EveryListing {
     /// How many accounts were asked, and how many have answered.
     asked: usize,
     answered: usize,
-    /// How many of them failed, and the first error.
     failed: usize,
-    first_error: Option<anyhow::Error>,
+    errors: accounts::ListingErrors,
     /// Whether some of it is on screen.
     listed: bool,
 }

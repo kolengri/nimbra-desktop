@@ -14,3 +14,15 @@ CLAUDE.md
 
 # Local Cargo config (scripts/local-core.sh on)
 .cargo/config.toml
+
+# Machine-local Supabase CLI project links and credentials
+/supabase/.temp/
+/supabase/.env
+
+# Built installers are delivered as local or CI artifacts.
+/artifacts/**/*.apk
+/artifacts/**/*.aab
+/artifacts/**/*.msix
+/artifacts/**/*.exe
+/artifacts/**/*.dmg
+/artifacts/**/*.app/

@@ -183,7 +183,7 @@ mod platform {
     #[cfg(target_os = "macos")]
     use wry::NewWindowResponse;
     use wry::dpi::{LogicalPosition, LogicalSize};
-    use wry::{Rect, WebView, WebViewBuilder};
+    use wry::{Rect, WebView};
 
     /// x, y, width and height, in window points.
     type Bounds = (f32, f32, f32, f32);
@@ -220,21 +220,33 @@ mod platform {
     }
 
     impl HtmlView {
-        /// Creates the (hidden) web view as a child of the app window, with `loaded` called
-        /// each time a page has loaded (its images too).
-        pub fn with_loaded(window: &gpui::Window, loaded: impl Fn() + 'static) -> Option<Self> {
-            Self::with_events(window, loaded, || {})
-        }
-
-        /// As `with_loaded`, with `ended` called when the process drawing the page has
-        /// gone (macOS ends one under memory pressure or after sleep): the view is blank
-        /// from then on, until a page is loaded in it again.
         pub fn with_events(
             window: &gpui::Window,
+            cx: &gpui::App,
+            loaded: impl Fn() + 'static,
+            ended: impl Fn() + 'static,
+        ) -> crate::native_child::Child<std::rc::Rc<Self>> {
+            crate::native_child::build(
+                window,
+                cx,
+                move |parent| Self::build(parent, loaded, ended).map(std::rc::Rc::new),
+                #[cfg(windows)]
+                |child, hwnd| crate::native_child::attach(&child.view, hwnd),
+            )
+        }
+
+        fn build(
+            window: &crate::native_child::Parent,
             loaded: impl Fn() + 'static,
             ended: impl Fn() + 'static,
         ) -> Option<Self> {
-            let builder = WebViewBuilder::new()
+            #[cfg(target_os = "macos")]
+            let builder = wry::WebViewBuilder::new();
+            #[cfg(windows)]
+            let mut context = crate::windows_platform::webview_context()?;
+            #[cfg(windows)]
+            let builder = crate::windows_platform::webview_builder(&mut context);
+            let builder = builder
                 .with_javascript_disabled()
                 .with_incognito(true)
                 .with_devtools(false)
@@ -1283,10 +1295,23 @@ mod platform {
         let _ = std::process::Command::new("/usr/bin/open")
             .arg(link)
             .spawn();
-        #[cfg(target_os = "windows")]
-        let _ = std::process::Command::new("rundll32")
-            .args(["url.dll,FileProtocolHandler", link])
-            .spawn();
+        #[cfg(windows)]
+        if !crate::integration::mailto_from_mail(link, None, None) {
+            use windows::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWDEFAULT};
+            use windows::core::{HSTRING, w};
+
+            // SAFETY: this is a checked web URL, passed as the target with no arguments.
+            unsafe {
+                ShellExecuteW(
+                    None,
+                    w!("open"),
+                    &HSTRING::from(link),
+                    None,
+                    None,
+                    SW_SHOWDEFAULT,
+                )
+            };
+        }
     }
 }
 
@@ -1309,15 +1334,13 @@ mod platform {
         pub fn copy(&self) -> bool {
             false
         }
-        pub fn with_loaded(_window: &gpui::Window, _loaded: impl Fn() + 'static) -> Option<Self> {
-            None
-        }
         pub fn with_events(
             _window: &gpui::Window,
+            _cx: &gpui::App,
             _loaded: impl Fn() + 'static,
             _ended: impl Fn() + 'static,
-        ) -> Option<Self> {
-            None
+        ) -> crate::native_child::Child<std::rc::Rc<Self>> {
+            crate::native_child::Child::ready(None)
         }
         pub fn place(&self, _full: (f32, f32, f32, f32), _clip: (f32, f32, f32, f32)) {}
         pub fn measure(&self, _answer: impl Fn(f32) + Send + 'static) {}

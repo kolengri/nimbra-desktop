@@ -1,0 +1,66 @@
+name: Android
+
+on:
+  pull_request:
+    paths:
+      - 'android/**'
+      - 'portal/**'
+      - 'device-sync/**'
+      - 'mail-oauth/**'
+      - '.github/workflows/android.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'android/**'
+      - 'portal/**'
+      - 'device-sync/**'
+      - 'mail-oauth/**'
+      - '.github/workflows/android.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: portal/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Install Android SDK packages
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358'
+      - name: Install portal dependencies
+        run: npm ci --prefix portal --no-audit --no-fund
+      - name: Build and lint Android client
+        env:
+          NIMBRA_SUPABASE_URL: ${{ vars.NIMBRA_SUPABASE_URL }}
+          NIMBRA_SUPABASE_PUBLISHABLE_KEY: ${{ vars.NIMBRA_SUPABASE_PUBLISHABLE_KEY }}
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
+          android/gradlew -p android --stacktrace \
+            '-Dorg.gradle.jvmargs=-Xmx2g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8' \
+            :app:lintDebug :app:assembleDebug :app:bundleRelease
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nimbra-android-debug
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nimbra-android-unsigned-release
+          path: android/app/build/outputs/bundle/release/app-release.aab
+          if-no-files-found: error

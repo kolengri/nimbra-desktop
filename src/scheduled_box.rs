@@ -11,24 +11,87 @@ pub struct Waiting {
     pub keeper: String,
     /// The account the draft is in (and sends from).
     pub account: String,
-    pub item: ScheduledItem,
+    pub item: Scheduled,
 }
 
-/// What the list keeps of a scheduled message.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ScheduledItem {
-    pub draft_id: String,
-    pub at_ms: i64,
-    pub subject: String,
+/// Cached and in-flight reads share a slot. Replacing it retires the old read,
+/// including a response already queued for the UI thread.
+#[derive(Default)]
+pub struct Previews {
+    entries: std::collections::HashMap<(String, String), Preview>,
+    next_request: u64,
 }
 
-impl From<&Scheduled> for ScheduledItem {
-    fn from(item: &Scheduled) -> Self {
-        ScheduledItem {
-            draft_id: item.draft_id.clone(),
-            at_ms: item.at_ms,
-            subject: item.subject.clone(),
+struct Preview {
+    owner: Option<crate::sending::DeliveryOwner>,
+    request: u64,
+    draft: Option<crate::mail::Draft>,
+}
+
+impl Previews {
+    pub fn get(&self, waiting: &Waiting) -> Option<(u64, &crate::mail::Draft)> {
+        let entry = self
+            .entries
+            .get(&waiting.draft_key())
+            .filter(|entry| entry.owner == waiting.item.owner)?;
+        Some((entry.request, entry.draft.as_ref()?))
+    }
+
+    pub fn begin(&mut self, waiting: &Waiting) -> Option<u64> {
+        let key = waiting.draft_key();
+        if self
+            .entries
+            .get(&key)
+            .is_some_and(|p| p.owner == waiting.item.owner)
+        {
+            return None;
         }
+        self.next_request += 1;
+        let request = self.next_request;
+        self.entries.insert(
+            key,
+            Preview {
+                owner: waiting.item.owner.clone(),
+                request,
+                draft: None,
+            },
+        );
+        Some(request)
+    }
+
+    pub fn finish(
+        &mut self,
+        waiting: &Waiting,
+        request: u64,
+        draft: Option<crate::mail::Draft>,
+    ) -> bool {
+        let key = waiting.draft_key();
+        let Some(entry) = self.entries.get_mut(&key) else {
+            return false;
+        };
+        if entry.request != request {
+            return false;
+        }
+        if draft.is_none() {
+            self.entries.remove(&key);
+            return false;
+        }
+        entry.draft = draft;
+        true
+    }
+
+    pub fn forget(&mut self, account: &str, id: &str) {
+        self.entries.remove(&(account.to_owned(), id.to_owned()));
+    }
+
+    pub fn retain_accounts(&mut self, keep: impl Fn(&str) -> bool) {
+        self.entries.retain(|(account, _), _| keep(account));
+    }
+}
+
+impl Waiting {
+    fn draft_key(&self) -> (String, String) {
+        (self.account.clone(), self.item.draft_id.clone())
     }
 }
 
@@ -51,16 +114,20 @@ pub fn waiting<'a>(
             if !every && account != shown {
                 continue;
             }
-            if found
-                .iter()
-                .any(|w| w.account == account && w.item.draft_id == item.draft_id)
-            {
+            if found.iter().any(|w| {
+                w.account == account
+                    && w.item.draft_id == item.draft_id
+                    && crate::sending::DeliveryOwner::same(
+                        w.item.owner.as_ref(),
+                        item.owner.as_ref(),
+                    )
+            }) {
                 continue;
             }
             found.push(Waiting {
                 keeper: keeper.to_string(),
                 account: account.to_string(),
-                item: item.into(),
+                item: item.clone(),
             });
         }
     }
@@ -194,11 +261,63 @@ mod tests {
 
     fn item(id: &str, at: i64, account: Option<&str>) -> Scheduled {
         Scheduled {
+            owner: None,
             draft_id: id.into(),
             at_ms: at,
             subject: format!("s-{id}"),
             account: account.map(str::to_string),
         }
+    }
+
+    #[test]
+    fn one_provider_draft_keeps_each_workspaces_preview_and_pending_reads_separate() {
+        let waiting = |profile: &str| {
+            let mut item = item("same-draft", 30, None);
+            item.owner = Some(crate::sending::DeliveryOwner {
+                project: "project".into(),
+                provider: "google".into(),
+                grant: "grant".into(),
+                user: profile.into(),
+                subject: Some("subject".into()),
+            });
+            Waiting {
+                keeper: "native-id".into(),
+                account: "native-id".into(),
+                item,
+            }
+        };
+        let draft = |to: &str| crate::mail::Draft {
+            id: "same-draft".into(),
+            thread_id: String::new(),
+            to: to.into(),
+            cc: String::new(),
+            bcc: String::new(),
+            attachments: vec![],
+            subject: "Scheduled".into(),
+            body: format!("Dear {to}"),
+            quoted: None,
+            html: None,
+            reply: None,
+        };
+        let (a, b) = (waiting("A"), waiting("B"));
+        let mut previews = Previews::default();
+        let initial = previews.begin(&a).unwrap();
+        assert!(previews.finish(&a, initial, Some(draft("a@example.invalid"))));
+        assert!(previews.get(&b).is_none());
+        previews.forget(&a.account, &a.item.draft_id);
+        let old = previews.begin(&a).unwrap();
+        let current = previews.begin(&b).unwrap();
+        assert!(previews.finish(&b, current, Some(draft("b@example.invalid"))));
+        assert!(!previews.finish(&a, old, Some(draft("a@example.invalid"))));
+        assert!(!previews.finish(&a, old, None));
+        let (page, shown) = previews.get(&b).unwrap();
+        assert_eq!(page, current);
+        assert_ne!(page, initial);
+        assert_eq!(shown.to, "b@example.invalid");
+        assert_eq!(shown.body, "Dear b@example.invalid");
+        assert!(previews.get(&a).is_none());
+        previews.retain_accounts(|account| account != a.account);
+        assert!(previews.get(&b).is_none());
     }
 
     #[test]

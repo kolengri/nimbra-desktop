@@ -215,6 +215,7 @@ const KEEP_LEFT: usize = 10;
 
 /// The web views of the conversation a window shows.
 pub struct MailViews {
+    building: HashMap<String, (u64, crate::native_child::Child<Rc<HtmlView>>)>,
     slots: HashMap<String, Rc<Slot>>,
     /// The slots not wanted now, kept for a return (`KEEP_LEFT`), most recently left first.
     left: std::collections::VecDeque<String>,
@@ -235,6 +236,7 @@ impl MailViews {
         let (tell, events) = unbounded();
         (
             MailViews {
+                building: HashMap::new(),
                 slots: HashMap::new(),
                 left: std::collections::VecDeque::new(),
                 next: 0,
@@ -262,7 +264,10 @@ impl MailViews {
         shown: bool,
         cover: Option<Cover>,
         window: &gpui::Window,
+        cx: &gpui::App,
     ) -> bool {
+        self.building
+            .retain(|key, _| wanted.iter().any(|w| w.key == *key));
         // Left now: hidden, and kept among the last few left; older ones go.
         let mut gone: Vec<String> = self
             .slots
@@ -299,24 +304,34 @@ impl MailViews {
             let slot = match self.slots.get(&key) {
                 Some(slot) => slot.clone(),
                 None => {
-                    let id = self.next;
-                    self.next += 1;
-                    let tell = self.tell.clone();
-                    let (loaded, ended) = (tell.clone(), tell.clone());
-                    let Some(view) = HtmlView::with_events(
-                        window,
-                        move || {
-                            let _ = loaded.unbounded_send(Event::Loaded(id));
-                        },
-                        move || {
-                            let _ = ended.unbounded_send(Event::Ended(id));
-                        },
-                    ) else {
+                    let (id, request) = self.building.entry(key.clone()).or_insert_with(|| {
+                        let id = self.next;
+                        self.next += 1;
+                        let loaded = self.tell.clone();
+                        let ended = self.tell.clone();
+                        let request = HtmlView::with_events(
+                            window,
+                            cx,
+                            move || {
+                                let _ = loaded.unbounded_send(Event::Loaded(id));
+                            },
+                            move || {
+                                let _ = ended.unbounded_send(Event::Ended(id));
+                            },
+                        );
+                        (id, request)
+                    });
+                    if request.pending() {
+                        continue;
+                    }
+                    let Some(view) = request.get().cloned() else {
                         return false;
                     };
+                    let id = *id;
+                    self.building.remove(&key);
                     let slot = Rc::new(Slot {
                         id,
-                        view: Rc::new(view),
+                        view,
                         height: Rc::new(Cell::new(0.)),
                         opening: Cell::new(None),
                         width: Cell::new(0.),
@@ -333,7 +348,7 @@ impl MailViews {
                         column: self.column.clone(),
                         page: Cell::new(None),
                         gave_up: Cell::new(false),
-                        tell,
+                        tell: self.tell.clone(),
                     });
                     self.slots.insert(key, slot.clone());
                     slot
@@ -546,6 +561,7 @@ impl MailViews {
     }
 
     pub fn clear(&mut self) {
+        self.building.clear();
         self.slots.clear();
         self.left.clear();
         self.restarts.clear();
@@ -583,7 +599,7 @@ pub fn wanted<'a>(
     let latest = mail
         .html
         .as_deref()
-        .map(|html| (0, mail.header.message_id.as_str(), html, all || latest_open));
+        .map(|html| (0, mail.html_view_id(), html, all || latest_open));
     // Newest first, so the ones loaded ahead are the latest.
     let earlier = mail.earlier.iter().enumerate().filter_map(|(k, e)| {
         let open = all || e.expanded;
@@ -623,6 +639,22 @@ mod tests {
         assert_eq!(message_key("a:t1", "<m@x>", 2), "a:t1<<m@x>>");
         assert_eq!(message_key("a:t1", "", 2), "a:t1#2");
         assert_ne!(message_key("a:t1", "", 1), message_key("a:t2", "", 1));
+    }
+
+    #[test]
+    fn a_refetched_scheduled_draft_gets_a_new_original_page() {
+        let mut mail = crate::data::Mail {
+            scheduled_page: Some("scheduled-1".into()),
+            ..Default::default()
+        };
+        mail.html = Some("<p>First version</p>".into());
+        let key = |m: &crate::data::Mail| wanted(m, "account:draft", false, true)[0].key.clone();
+        let first = key(&mail);
+        assert_eq!(key(&mail), first);
+        mail.html = Some("<p>Second version</p>".into());
+        mail.scheduled_page = Some("scheduled-2".into());
+        assert_ne!(key(&mail), first);
+        assert!(mail.header.message_id.is_empty());
     }
 
     #[test]

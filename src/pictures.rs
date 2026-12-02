@@ -394,6 +394,12 @@ pub(super) struct Pictures {
 }
 
 impl Pictures {
+    pub(super) fn use_kept_lookup(&mut self, sources: &[Source]) {
+        self.lookup = Arc::new(Kept::default());
+        self.known.clear();
+        self.reset(sources);
+    }
+
     /// Where pictures are looked up, for work off the main thread (`for_notification`).
     pub(super) fn lookup(&self) -> Arc<dyn Lookup> {
         self.lookup.clone()

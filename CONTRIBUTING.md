@@ -31,16 +31,16 @@ The best help often isn't a pull request:
 You need a Mac on macOS 26 or later with Xcode 26 and a Rust toolchain (`rustup`, stable).
 
 ```sh
-scripts/gpui-patch.sh sync      # once, and after patches/gpui.patch changes
-cargo run                       # sample data, no network
-NIMBRA_DEMO=1 cargo run         # the same, even with an account set up
+npm ci --prefix portal --no-audit --no-fund
+scripts/gpui-patch.sh sync
+mail-oauth/prepare-core.sh desktop
+cargo run                       # open the configured workspace
+NIMBRA_DEMO=1 cargo run         # sample data
 ./scripts/run-dev.sh            # signed debug build, for the Keychain and notifications
 ./scripts/bundle-macos.sh       # the release Nimbra.app
 ```
 
-Without an OAuth client in `~/.config/nimbra/oauth.env`, Nimbra runs on built-in sample data and never touches the
-network. That's all most changes need. To use a real account, follow [Connecting your mail](docs/accounts.md#gmail)
-with a Google Cloud project of your own. Never commit a client id, a secret or a token.
+Use `NIMBRA_DEMO=1` to work with sample data. To use a real account or configure direct developer OAuth, follow [Connecting your mail](docs/accounts.md#gmail).
 
 Test copies of the app should never touch your real mail store. Run them with a throwaway home folder:
 

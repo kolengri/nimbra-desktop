@@ -1,0 +1,8 @@
+scripts/gpui-patch.sh text eol=lf
+patches/gpui.patch text eol=lf whitespace=-blank-at-eol
+mail-oauth/prepare-core.sh text eol=lf
+mail-oauth/core.patch text eol=lf whitespace=-blank-at-eol
+mail-oauth/core-files.git-hashes text eol=lf
+android/native/device-sync.patch text eol=lf whitespace=-blank-at-eol
+android/gradlew.bat text eol=crlf
+scripts/local-core.sh text eol=lf

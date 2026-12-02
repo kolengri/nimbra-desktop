@@ -18,34 +18,23 @@ if [ -f "$BUILD_ENV" ]; then
   set +a
 fi
 
-# A release build carries the Google and Microsoft sign-in clients, so that anyone can add
-# those accounts (see `built_in` in nimbra-core's gmail.rs). They are read from oauth.env, line by
-# line and never run as a script; other builds read that file at run time instead.
-OAUTH_ENV="${HOME}/.config/nimbra/oauth.env"
-if [ "${NIMBRA_RELEASE:-}" = "1" ] && [ -f "$OAUTH_ENV" ]; then
-  oauth_value() {
-    sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" "$OAUTH_ENV" | head -1 | tr -d '"'
-  }
-  export NIMBRA_BUILTIN_GOOGLE_CLIENT_ID="$(oauth_value NIMBRA_GOOGLE_CLIENT_ID)"
-  export NIMBRA_BUILTIN_GOOGLE_CLIENT_SECRET="$(oauth_value NIMBRA_GOOGLE_CLIENT_SECRET)"
-  export NIMBRA_BUILTIN_MICROSOFT_CLIENT_ID="$(oauth_value NIMBRA_MICROSOFT_CLIENT_ID)"
-  for name in NIMBRA_BUILTIN_GOOGLE_CLIENT_ID NIMBRA_BUILTIN_GOOGLE_CLIENT_SECRET NIMBRA_BUILTIN_MICROSOFT_CLIENT_ID; do
-    [ -n "${!name}" ] || { echo "error: $name is empty: check $OAUTH_ENV" >&2; exit 1; }
-  done
-  echo "Including the Google and Microsoft sign-in clients"
-fi
-
 # Release builds update themselves from the website's manifest (src/update.rs); others never.
 if [ "${NIMBRA_RELEASE:-}" = "1" ]; then
-  export NIMBRA_UPDATE_FEED="https://nimbra.me/releases/latest.json"
+  if ! [[ "${NIMBRA_UPDATE_TEAM:-}" =~ ^[A-Z0-9]{10}$ ]]; then
+    echo "Set NIMBRA_UPDATE_TEAM to the Developer ID team signing this release." >&2
+    exit 1
+  fi
+  export NIMBRA_UPDATE_TEAM
+  export NIMBRA_UPDATE_FEED="https://github.com/kolengri/nimbra-desktop/releases/latest/download/latest.json"
 fi
 
+mail-oauth/prepare-core.sh package
 scripts/gpui-patch.sh sync
-cargo build --release
+executable=$(node scripts/release-engine.mjs build)
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp target/release/nimbra "$APP/Contents/MacOS/nimbra"
+cp "$executable" "$APP/Contents/MacOS/nimbra"
 # The sound mail notifications play (src/notify.rs).
 cp assets/sounds/mail.caf "$APP/Contents/Resources/mail.caf"
 cp assets/sounds/welcome.caf "$APP/Contents/Resources/welcome.caf"

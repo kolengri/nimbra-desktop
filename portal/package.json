@@ -1,0 +1,8 @@
+{
+  "name": "nimbra-device-workspace",
+  "private": true,
+  "type": "module",
+  "scripts": { "build": "node build.mjs", "test": "node --test *.test.mjs" },
+  "dependencies": { "@supabase/supabase-js": "2.120.0" },
+  "devDependencies": { "esbuild": "0.28.2" }
+}

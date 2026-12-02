@@ -1,5 +1,7 @@
 //! Nimbra — a mail client concept, mocked in GPUI with static data.
 
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod about;
 mod app;
 mod app_icon;
@@ -20,6 +22,10 @@ mod integration;
 mod keyboard;
 mod listing;
 mod mail_views;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[path = "../mcp/mod.rs"]
+mod mcp;
+mod native_child;
 mod notify;
 mod pending;
 mod place;
@@ -51,6 +57,8 @@ mod webkeys;
 mod webview;
 mod when;
 mod window_frame;
+#[cfg(windows)]
+mod windows_platform;
 
 // The engine, as it was before it moved to its own crate: `crate::mail` and the like.
 use nimbra_core::{
@@ -242,6 +250,8 @@ fn keep_frame(window: &mut gpui::Window, cx: &mut gpui::Context<Nimbra>) {
 /// zoom, Escape, switching account. Every other key is in `shortcuts::TABLE`.
 pub fn fixed_bindings() -> Vec<KeyBinding> {
     vec![
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        KeyBinding::new("ctrl-alt-shift-m", app::AssistantAccess, None),
         // Copies text selected in the reader.
         KeyBinding::new("cmd-c", input::Copy, Some("Mail")),
         KeyBinding::new("ctrl-c", input::Copy, Some("Mail")),
@@ -367,6 +377,8 @@ fn app_menus() -> Vec<gpui::Menu> {
                 MenuItem::action("Check for Updates…", CheckForUpdates),
                 MenuItem::separator(),
                 MenuItem::action("Settings…", OpenSettings),
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
+                MenuItem::action("Assistant Access…", app::AssistantAccess),
                 MenuItem::separator(),
                 MenuItem::action("Hide Nimbra", HideApp),
                 MenuItem::action("Hide Others", HideOthers),
@@ -484,6 +496,20 @@ pub fn apply_shortcuts(cx: &mut App) {
 }
 
 fn main() {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "--mcp") {
+        if mcp::stdio().is_err() {
+            eprintln!("Nimbra's MCP stdio connection ended with an I/O error.");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    #[cfg(windows)]
+    if let Err(error) = windows_platform::initialize() {
+        windows_platform::show_startup_error(&error);
+        std::process::exit(1);
+    }
     // Before any window builds its pipelines.
     erase::install();
     quitting::install();
@@ -615,9 +641,16 @@ fn main() {
                     wallpaper::install(window);
                     // Hovers and the pointer follow it with another app in front too.
                     blur::track_pointer_always(window);
-                    // The red close button hides the window too, instead of quitting.
+                    // Closing on macOS leaves the app running for the Dock to reopen.
+                    #[cfg(target_os = "macos")]
                     window.on_window_should_close(cx, |window, _| {
                         blur::set_visible(window, false);
+                        false
+                    });
+                    #[cfg(windows)]
+                    window.on_window_should_close(cx, |_, cx| {
+                        // Keep the main view alive until its quit handler flushes writes.
+                        cx.quit();
                         false
                     });
                     let view = cx.new(Nimbra::new);
@@ -628,6 +661,8 @@ fn main() {
             )
             .expect("window should open");
         MAIN_WINDOW.with(|main| main.set(Some(main_window.into())));
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        app::install_mcp(main_window, cx);
         // Quit with the main window. A menu pop-up closing must not end the app.
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {

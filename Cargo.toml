@@ -4,6 +4,8 @@ version = "0.1.23"
 edition = "2024"
 
 [dependencies]
+mail-oauth = { package = "nimbra-mail-oauth", path = "mail-oauth" }
+device-sync = { package = "nimbra-device-sync", path = "device-sync" }
 # The mail engine, shared with the iOS app (github.com/nimbra-mail/core), pinned to a
 # release tag. To build against a local checkout in ../core instead, run
 # `scripts/local-core.sh on` (a gitignored Cargo patch; see docs/development.md).
@@ -40,10 +42,13 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std"
 objc2-contacts = { version = "0.3.2", default-features = false, features = ["std", "block2", "CNContact", "CNContactFetchRequest", "CNContactFormatter", "CNContactStore", "CNFetchRequest", "CNLabeledValue"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "block2", "NSArray", "NSBundle", "NSData", "NSError", "NSNotification", "NSObject", "NSOperation", "NSString", "NSThread", "NSURL"] }
 
-# The same versions wry uses, for what it does not pass on (see `webview.rs`).
 [target.'cfg(target_os = "windows")'.dependencies]
+dirs = "7"
+# Keep the core's SQLCipher enabled and build its crypto provider into the executable.
+rusqlite = { version = "0.43.0", default-features = false, features = ["bundled-sqlcipher-vendored-openssl"] }
+# The same WebView2 interfaces wry uses, for what it does not pass on (see `webview.rs`).
 webview2-com = "0.39"
-windows = { version = "0.62", features = ["Win32_System_Com"] }
+windows = { version = "0.62", features = ["Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_IO", "Win32_System_Pipes", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 wry = "0.58"

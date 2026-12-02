@@ -14,8 +14,12 @@ How to build and run Nimbra, open any screen directly, work on the engine beside
 
 ## Building
 
+For Windows development and packaging, see [Nimbra on Windows](windows.md).
+
 ```sh
+npm ci --prefix portal
 scripts/gpui-patch.sh sync
+mail-oauth/prepare-core.sh desktop
 cargo run
 ```
 
@@ -23,7 +27,7 @@ Nimbra builds GPUI 0.2.2 with a small patch (`patches/gpui.patch`: text in dark 
 
 Nimbra's mail engine is its own repo, [nimbra-core](https://github.com/nimbra-mail/core); Cargo fetches it from GitHub at the release tag in `Cargo.toml`. To change the engine and the app together, see [Working on the engine](#working-on-the-engine).
 
-Without an account set up, or with `NIMBRA_DEMO=1`, Nimbra runs on built-in sample data and never touches the network. To use a real account in a build of your own, see [Connecting your mail](accounts.md#gmail).
+Set `NIMBRA_DEMO=1` for sample mail. A configured workspace normally opens the sign-in screen. Saved accounts stay available for reconnection when the build lacks their native registration. To use a real account in a build of your own, see [Connecting your mail](accounts.md#gmail).
 
 To build the Mac app:
 
@@ -59,7 +63,9 @@ scripts/local-core.sh status  # which one is in use
 scripts/local-core.sh off     # back to the release tag
 ```
 
-`on` writes a gitignored `.cargo/config.toml` with a `[patch]` for the git dependency; `Cargo.toml` stays as it is. While it is on, `Cargo.lock` points nimbra-core at the local path: run `off` before committing (CI rejects a `Cargo.lock` without the GitHub source). To take up a new engine release, change the tag in `Cargo.toml` (both entries) and run `cargo update -p nimbra-core`.
+`on` reads the sibling checkout and builds a snapshot under `target/mail-oauth`. Use a checkout based on the pinned `v0.1.21` revision. Edits and new files in its desktop crate are included. Files owned by the checked mail patch must match their pristine or patched version. After editing the sibling, run `mail-oauth/prepare-core.sh desktop` before Cargo. The development launcher does this automatically.
+
+Both modes maintain a marked block in the active project Cargo config alongside your own settings. Use a regular project config file. The scripts stop if that file is a symlink or contains a conflicting override for the same engine. Local mode uses a Cargo path patch. Run `scripts/local-core.sh off` before sharing the lockfile to restore the upstream Git pin and its checked source replacement.
 
 ## Layout
 

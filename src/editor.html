@@ -93,7 +93,7 @@ body { font: 15px/1.6 Geist, -apple-system, BlinkMacSystemFont, sans-serif; -web
     let key = parts.pop();
     if (key === '' && parts[parts.length - 1] === '') { parts.pop(); key = '-'; }
     const has = (m) => parts.includes(m);
-    return event.metaKey === has('cmd') && event.ctrlKey === has('ctrl')
+    return event.metaKey === (has('cmd') || has('win') || has('super')) && event.ctrlKey === has('ctrl')
       && event.altKey === has('alt') && event.shiftKey === has('shift')
       && pressed(event) === key;
   });

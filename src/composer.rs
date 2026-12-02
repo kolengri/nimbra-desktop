@@ -38,6 +38,7 @@ const FILES_PAD: f32 = 12.;
 pub(super) struct Composer {
     /// Tells composers apart while one is still finishing in the background.
     pub(super) serial: u64,
+    pub(super) closed_owner: Option<crate::sending::DeliveryOwner>,
     pub(super) to: Entity<TextInput>,
     pub(super) cc: Entity<TextInput>,
     pub(super) bcc: Entity<TextInput>,
@@ -600,6 +601,7 @@ impl Nimbra {
         let (bcc, s5) = self.new_field(Field::Bcc, "", cx);
         self.composer_serial += 1;
         let mut composer = Composer {
+            closed_owner: None,
             serial: self.composer_serial,
             to,
             cc,
@@ -776,7 +778,8 @@ impl Nimbra {
         };
         // The composer moved to another window: the editor is made again there (its content
         // is kept in the composer and loaded once the new one is ready).
-        if self.editor.is_some() && self.editor_window != Some(window.window_handle()) {
+        if self.editor_window != Some(window.window_handle()) {
+            self.editor_request = None;
             if let Some(editor) = self.editor.take() {
                 // It may still have the keyboard of the window it leaves (a native view):
                 // given back there, or typing in that window's own fields goes nowhere.
@@ -791,18 +794,30 @@ impl Nimbra {
         }
         if self.editor.is_none() && !self.editor_failed {
             self.editor_window = Some(window.window_handle());
-            let (events, mut incoming) = futures::channel::mpsc::unbounded();
+
             // Its events are its window's composer's (`desk.rs`).
             let desk = self.desk_at;
-            match crate::editor::EditorView::new(window, events) {
-                Some(view) => {
-                    self.editor = Some(std::rc::Rc::new(view));
+            match crate::editor::Request::poll(&mut self.editor_request, window, cx) {
+                std::task::Poll::Pending => return,
+                std::task::Poll::Ready(Some(view)) => {
+                    let incoming = view.events.clone();
+                    let source = std::rc::Rc::downgrade(&view);
+                    self.editor = Some(view);
                     cx.spawn(async move |this, cx| {
-                        use futures::StreamExt as _;
                         while let Some(event) = incoming.next().await {
+                            let Some(source) = source.upgrade() else {
+                                break;
+                            };
                             if this
                                 .update(cx, |this, cx| {
-                                    this.on_desk(desk, cx, |this, cx| this.editor_event(event, cx))
+                                    if this
+                                        .editor_at(desk)
+                                        .is_some_and(|editor| std::rc::Rc::ptr_eq(editor, &source))
+                                    {
+                                        this.on_desk(desk, cx, |this, cx| {
+                                            this.editor_event(event, cx)
+                                        });
+                                    }
                                 })
                                 .is_err()
                             {
@@ -812,7 +827,7 @@ impl Nimbra {
                     })
                     .detach();
                 }
-                None => self.editor_failed = true,
+                std::task::Poll::Ready(None) => self.editor_failed = true,
             }
         }
         let Some(editor) = self.editor.clone().filter(|_| !self.editor_failed) else {
@@ -907,7 +922,11 @@ impl Nimbra {
         editor.set_visible(true);
     }
 
-    fn editor_event(&mut self, event: crate::editor::EditorEvent, cx: &mut Context<Self>) {
+    pub(super) fn editor_event(
+        &mut self,
+        event: crate::editor::EditorEvent,
+        cx: &mut Context<Self>,
+    ) {
         use crate::editor::EditorEvent;
         match event {
             EditorEvent::Ready => {
@@ -1225,6 +1244,7 @@ impl Nimbra {
             return;
         }
         self.compose_ask = false;
+        self.editor_request = None;
         if let Some(editor) = &self.editor {
             editor.set_visible(false);
             editor.blur();
@@ -1295,7 +1315,7 @@ impl Nimbra {
                     n.on_serial(serial, cx, |n, cx| {
                         n.compose_host = Some(handle);
                         n.compose_detached = true;
-                        n.move_desk(Some(handle));
+                        n.move_desk(Some(handle), cx);
                         if let Some(composer) = &n.compose {
                             n.pending_focus = Some(composer.to.read(cx).focus_handle(cx));
                         }
@@ -1323,7 +1343,7 @@ impl Nimbra {
         self.compose_home = None;
         self.compose_host = home;
         self.compose_detached = false;
-        self.move_desk(home);
+        self.move_desk(home, cx);
         if let Some(composer) = &mut self.compose {
             composer.full = false;
             composer.position = None;
@@ -1514,7 +1534,7 @@ impl Nimbra {
                 };
                 let (_, composer) = self.closed_drafts.remove(pos);
                 let serial = composer.serial;
-                self.parked.push((Parked::Closing, composer));
+                self.park_closing(composer);
                 serial
             }
         };
@@ -2105,6 +2125,15 @@ impl Nimbra {
             .parked
             .iter()
             .any(|(kind, c)| c.serial == serial && matches!(kind, Parked::Closing));
+        if closing {
+            let account = from.as_deref().unwrap_or(&self.account_id);
+            let owner = self.delivery_owner(account, Some(&client));
+            if self.composer_mut(serial).is_some_and(|c| {
+                !crate::sending::DeliveryOwner::same(c.closed_owner.as_ref(), owner.as_ref())
+            }) {
+                return;
+            }
+        }
         if (explicit || closing) && self.composer_mut(serial).is_some_and(|c| !c.sending) {
             self.show_in_drafts(serial, cx);
         }
@@ -2284,6 +2313,7 @@ impl Nimbra {
                     if let Some(draft_id) = composer.draft_id.clone() {
                         let subject = composer.subject.read(cx).text();
                         let item = Scheduled {
+                            owner: composer.closed_owner.clone(),
                             draft_id,
                             at_ms: at,
                             subject,
@@ -2532,6 +2562,13 @@ impl Nimbra {
         }
     }
 
+    pub(super) fn park_closing(&mut self, mut composer: Composer) {
+        let account = composer.account.as_deref().unwrap_or(&self.account_id);
+        composer.closed_owner =
+            self.delivery_owner(account, self.client_for(Some(account)).as_ref());
+        self.parked.push((Parked::Closing, composer));
+    }
+
     /// Closes the composer. Its last edits are still saved to Drafts.
     pub(super) fn close_compose(&mut self, cx: &mut Context<Self>) {
         self.compose_ask = false;
@@ -2542,15 +2579,16 @@ impl Nimbra {
         self.composer_gone(cx);
         composer.suggest = None;
         let unsaved = composer.saving || (composer.dirty() && composer.has_content(cx));
-        if self.connection.is_some() && unsaved {
+        let account = composer.account.as_deref().unwrap_or(&self.account_id);
+        if unsaved && !self.is_demo() && self.keeps(account) {
             let serial = composer.serial;
-            self.parked.push((Parked::Closing, composer));
+            self.park_closing(composer);
             self.save_composer(serial, false, cx);
         } else if composer.draft_id.is_some() && composer.listed_as.is_none() {
             // Saved already (as typing paused): in Drafts now all the same, its composer
             // kept for Edit draft on that row until Drafts is listed again.
             let serial = composer.serial;
-            self.parked.push((Parked::Closing, composer));
+            self.park_closing(composer);
             self.show_in_drafts(serial, cx);
             if let Some(pos) = self.parked.iter().position(|(_, c)| c.serial == serial) {
                 let (_, composer) = self.parked.remove(pos);
@@ -2569,7 +2607,7 @@ impl Nimbra {
             // A draft from Drafts, its edits saved as typing paused: its row there still
             // has what it had when it was opened. Brought up to date, and read again.
             let serial = composer.serial;
-            self.parked.push((Parked::Closing, composer));
+            self.park_closing(composer);
             self.show_in_drafts(serial, cx);
             self.parked.retain(|(_, c)| c.serial != serial);
             if self.mailbox.base() == View::Drafts {

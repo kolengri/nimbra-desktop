@@ -25,6 +25,7 @@ pub(super) struct Desk {
     ask_focus: FocusHandle,
     ask_return: Option<FocusHandle>,
     pending_focus: Option<FocusHandle>,
+    editor_request: Option<crate::editor::Request>,
     editor: Option<std::rc::Rc<crate::editor::EditorView>>,
     editor_ready: bool,
     editor_painted: bool,
@@ -57,6 +58,7 @@ impl Desk {
             ask_focus: cx.focus_handle(),
             ask_return: None,
             pending_focus: None,
+            editor_request: None,
             editor: None,
             editor_ready: false,
             editor_painted: false,
@@ -93,6 +95,7 @@ impl Nimbra {
         swap(&mut self.ask_focus, &mut desk.ask_focus);
         swap(&mut self.ask_return, &mut desk.ask_return);
         swap(&mut self.pending_focus, &mut desk.pending_focus);
+        swap(&mut self.editor_request, &mut desk.editor_request);
         swap(&mut self.editor, &mut desk.editor);
         swap(&mut self.editor_ready, &mut desk.editor_ready);
         swap(&mut self.editor_painted, &mut desk.editor_painted);
@@ -104,6 +107,21 @@ impl Nimbra {
         swap(&mut self.editor_origin, &mut desk.editor_origin);
         swap(&mut self.format_hint, &mut desk.format_hint);
         swap(&mut self.signature_choices, &mut desk.signature_choices);
+    }
+
+    pub(super) fn editor_at(
+        &self,
+        key: Option<gpui::AnyWindowHandle>,
+    ) -> Option<&std::rc::Rc<crate::editor::EditorView>> {
+        if self.desk_at == key {
+            self.editor.as_ref()
+        } else {
+            self.desks
+                .iter()
+                .find(|desk| desk.key == key)?
+                .editor
+                .as_ref()
+        }
     }
 
     /// Puts the desk of the window `key` in use (a new one if it has none yet).
@@ -191,7 +209,15 @@ impl Nimbra {
     /// The desk in use now belongs to the window `key` (its composer moved there, as a
     /// composer detaching into a window of its own does). That window's own desk, if it
     /// has one with nothing in it, goes.
-    pub(super) fn move_desk(&mut self, key: Option<gpui::AnyWindowHandle>) {
+    pub(super) fn move_desk(&mut self, key: Option<gpui::AnyWindowHandle>, cx: &mut Context<Self>) {
+        self.editor_request = None;
+        if let (Some(editor), Some(serial)) =
+            (self.editor.clone(), self.compose.as_ref().map(|c| c.serial))
+        {
+            for event in editor.events.body_before_move(serial) {
+                self.editor_event(event, cx);
+            }
+        }
         self.desks.retain(|d| d.key != key || d.compose.is_some());
         self.desk_at = key;
     }

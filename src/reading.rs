@@ -12,9 +12,15 @@ pub(super) fn long_date(timestamp_ms: i64) -> String {
     crate::when::millis(timestamp_ms, crate::when::LONG)
 }
 
+#[cfg(not(windows))]
 fn downloads_dir() -> anyhow::Result<std::path::PathBuf> {
     let home = std::env::var_os("HOME").ok_or_else(|| anyhow::anyhow!("no home folder"))?;
     Ok(std::path::PathBuf::from(home).join("Downloads"))
+}
+
+#[cfg(windows)]
+fn downloads_dir() -> anyhow::Result<std::path::PathBuf> {
+    dirs::download_dir().ok_or_else(|| anyhow::anyhow!("Windows could not locate Downloads"))
 }
 
 /// Writes `bytes` to a new file in `dir` named `name` or, when that is taken, "Plan 2.pdf"
@@ -25,6 +31,10 @@ pub(super) fn save_new(
     bytes: &[u8],
 ) -> anyhow::Result<std::path::PathBuf> {
     use std::io::Write as _;
+    #[cfg(windows)]
+    let windows_name = crate::windows_platform::attachment_name(name);
+    #[cfg(windows)]
+    let name = windows_name.as_str();
     let (stem, ext) = match name.rsplit_once('.') {
         Some((stem, ext)) if !stem.is_empty() => (stem.to_string(), format!(".{ext}")),
         _ => (name.to_string(), String::new()),
@@ -40,13 +50,27 @@ pub(super) fn save_new(
         options.write(true).create_new(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            use windows::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+            // Hold the name in place while the download mark is written by path.
+            options.share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0);
+        }
         let mut file = match options.open(&path) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e.into()),
         };
+        #[cfg(not(windows))]
         quarantine(&file);
-        if let Err(e) = file.write_all(bytes) {
+        #[cfg(windows)]
+        let written =
+            crate::windows_platform::mark_download(&path).and_then(|_| file.write_all(bytes));
+        #[cfg(not(windows))]
+        let written = file.write_all(bytes);
+        if let Err(e) = written {
+            drop(file);
             let _ = std::fs::remove_file(&path);
             return Err(e.into());
         }
@@ -94,7 +118,7 @@ fn quarantine(file: &std::fs::File) {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 fn quarantine(_: &std::fs::File) {}
 
 fn previews_root() -> std::path::PathBuf {
@@ -261,10 +285,10 @@ fn private_folder_in(root: &std::path::Path) -> anyhow::Result<std::path::PathBu
     getrandom::getrandom(&mut id).map_err(|e| anyhow::anyhow!("{e}"))?;
     let dir = root.join(id.iter().map(|b| format!("{b:02x}")).collect::<String>());
     private(root)?;
-    let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(&dir)?;
+    std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).create(&dir)?;
+    #[cfg(not(unix))]
+    std::fs::create_dir(&dir)?;
     Ok(dir)
 }
 
@@ -438,23 +462,36 @@ impl Nimbra {
     }
 
     /// Creates, loads, shows or hides the web view to match the current state.
-    pub(super) fn sync_html_view(&mut self, window: &mut Window) {
+    pub(super) fn sync_html_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settle_folds();
         self.fold_lead.set(None);
         // A print job has a view of its own, so the email shown does not replace it, and it
         // is light whatever the theme.
-        if let Some(doc) = self.print_pending.take() {
-            if self.print_view.is_none() {
+        if self.print_pending.is_some() {
+            let child = self.print_view.get_or_insert_with(|| {
                 let events = self.print_events.clone();
-                self.print_view = HtmlView::with_loaded(window, move || {
-                    let _ = events.unbounded_send(PrintEvent::Loaded);
-                });
-            }
-            if let Some(view) = &self.print_view {
-                view.set_dark(false, false);
-                // Never shown, but it needs a page's size to lay the document out.
-                view.set_bounds(0., 0., 800., 1000.);
-                view.show_page(&doc);
+                HtmlView::with_events(
+                    window,
+                    cx,
+                    move || {
+                        let _ = events.unbounded_send(PrintEvent::Loaded);
+                    },
+                    || {},
+                )
+            });
+            if !child.pending() {
+                let doc = self.print_pending.take().unwrap();
+                if let Some(view) = child.get() {
+                    view.set_dark(false, false);
+                    // Never shown, but it needs a page's size to lay the document out.
+                    view.set_bounds(0., 0., 800., 1000.);
+                    view.show_page(&doc);
+                    self.print_timeout(self.print_job, cx);
+                } else {
+                    self.print_view = None;
+                    self.print_waiting = None;
+                    self.notice = Some("The print view could not be opened.".into());
+                }
             }
         }
         let Some(mail) = self.mails.get(self.selected).filter(|_| self.original_on()) else {
@@ -483,7 +520,7 @@ impl Nimbra {
                 wanted.push(crate::mail_views::Wanted {
                     key: crate::mail_views::message_key(
                         &self.original_thread(other),
-                        &other.header.message_id,
+                        other.html_view_id(),
                         0,
                     ),
                     html,
@@ -516,7 +553,7 @@ impl Nimbra {
         let zoom = crate::webview::zoom_for(self.settings.reader_text);
         if !self
             .mail_views
-            .sync(wanted, look, &account, zoom, shown, cover, window)
+            .sync(wanted, look, &account, zoom, shown, cover, window, cx)
         {
             // No web view on this platform: the native reader.
             self.original = false;
@@ -602,6 +639,9 @@ impl Nimbra {
         self.print_pending = Some(print::document(&page));
         self.print_waiting = Some(job);
         cx.notify();
+    }
+
+    fn print_timeout(&self, job: u64, cx: &mut Context<Self>) {
         // The page says when it has loaded (`print_event`). One that never does (an image
         // that never arrives) is printed as it is after a while.
         cx.spawn(async move |this, cx| {
@@ -609,7 +649,7 @@ impl Nimbra {
             this.update(cx, |this, _| {
                 if this.print_waiting == Some(job) {
                     this.print_waiting = None;
-                    if let Some(view) = &this.print_view {
+                    if let Some(view) = this.print_view.as_ref().and_then(|v| v.get()) {
                         view.print();
                     }
                 }
@@ -680,7 +720,10 @@ impl Nimbra {
     /// What the print view says. Once the page of the job waiting has loaded and given its
     /// emails their shadow roots, the print panel opens.
     pub(super) fn print_event(&mut self, event: PrintEvent, cx: &mut Context<Self>) {
-        let (Some(job), Some(view)) = (self.print_waiting, &self.print_view) else {
+        let (Some(job), Some(view)) = (
+            self.print_waiting,
+            self.print_view.as_ref().and_then(|v| v.get()),
+        ) else {
             return;
         };
         match event {
@@ -707,7 +750,9 @@ impl Nimbra {
                         .timer(Duration::from_millis(600))
                         .await;
                     this.update(cx, |this, _| {
-                        if let Some(view) = &this.print_view {
+                        if this.print_job == job
+                            && let Some(view) = this.print_view.as_ref().and_then(|v| v.get())
+                        {
                             view.print();
                         }
                     })
@@ -721,6 +766,11 @@ impl Nimbra {
     /// Shows a file being attached to a message with Quick Look, from the account's private
     /// preview folder, as an attachment in received mail is.
     pub(super) fn preview_file(&mut self, name: String, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        if cfg!(windows) {
+            self.notice = Some("Attachment previews are unavailable on Windows.".into());
+            cx.notify();
+            return;
+        }
         let account = self
             .compose_from()
             .unwrap_or_else(|| self.account_id.clone());
@@ -787,12 +837,7 @@ impl Nimbra {
                 match result {
                     Ok(path) => {
                         if save {
-                            let _ = std::process::Command::new("/usr/bin/open")
-                                .arg("-R")
-                                .arg(&path)
-                                .stdout(std::process::Stdio::null())
-                                .stderr(std::process::Stdio::null())
-                                .spawn();
+                            cx.reveal_path(&path);
                         } else {
                             quick_look(&path);
                         }
@@ -2172,7 +2217,7 @@ impl Nimbra {
                 .mail_views
                 .slot(&crate::mail_views::message_key(
                     &self.original_thread(m),
-                    &m.header.message_id,
+                    m.html_view_id(),
                     0,
                 ))
                 .is_some_and(|slot| slot.waiting())
@@ -2984,15 +3029,22 @@ impl Nimbra {
                                 t.text3,
                             )),
                     )
-                    .child({
-                        let busy = self.attachment_busy.get(&att.attachment_id) == Some(&false);
-                        attachment_button(t, "eye", busy, false)
-                            .id(("attachment-preview", base + i))
-                            .press(t)
-                            .tooltip(tip(t.dark, "Quick Look", ""))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.fetch_attachment(preview.clone(), from.as_deref(), false, cx)
-                            }))
+                    .when(!cfg!(windows), |row| {
+                        row.child({
+                            let busy = self.attachment_busy.get(&att.attachment_id) == Some(&false);
+                            attachment_button(t, "eye", busy, false)
+                                .id(("attachment-preview", base + i))
+                                .press(t)
+                                .tooltip(tip(t.dark, "Quick Look", ""))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.fetch_attachment(
+                                        preview.clone(),
+                                        from.as_deref(),
+                                        false,
+                                        cx,
+                                    )
+                                }))
+                        })
                     })
                     .child({
                         let busy = self.attachment_busy.get(&att.attachment_id) == Some(&true);
@@ -3253,7 +3305,7 @@ impl Nimbra {
     ) -> Div {
         let m = conv.mail;
         let (blocks, message_id) = match index {
-            0 => (self.latest_blocks(m), m.header.message_id.as_str()),
+            0 => (self.latest_blocks(m), m.html_view_id()),
             k => {
                 let e = &m.earlier[k - 1];
                 (&e.blocks[..], e.header.message_id.as_str())
@@ -4204,7 +4256,9 @@ mod tests {
         let steps: Vec<f32> = (0..=20).map(|i| ease_in_out(i as f32 / 20.)).collect();
         assert!(steps.windows(2).all(|w| w[1] >= w[0]));
     }
-    use std::path::{Path, PathBuf};
+    #[cfg(unix)]
+    use std::path::Path;
+    use std::path::PathBuf;
 
     /// An empty folder of the test's own, removed when it ends.
     struct Scratch(PathBuf);
@@ -4225,6 +4279,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn mode(path: &Path) -> u32 {
         use std::os::unix::fs::PermissionsExt;
         std::fs::symlink_metadata(path)
@@ -4262,6 +4317,11 @@ mod tests {
             (path.file_name().unwrap(), std::fs::read(&path).unwrap()),
             ("Plan.pdf".as_ref(), b"pdf".to_vec())
         );
+        #[cfg(windows)]
+        assert_eq!(
+            std::fs::read_to_string(path.with_file_name("Plan.pdf:Zone.Identifier")).unwrap(),
+            "[ZoneTransfer]\r\nZoneId=3\r\n"
+        );
     }
 
     #[test]
@@ -4273,6 +4333,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn save_new_never_writes_through_a_dangling_link() {
         let scratch = Scratch::new();
         let target = scratch.0.join("elsewhere.plist");
@@ -4282,6 +4343,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn save_new_skips_a_dangling_link_for_the_next_name() {
         let scratch = Scratch::new();
         std::os::unix::fs::symlink(scratch.0.join("gone"), scratch.0.join("report.pdf")).unwrap();
@@ -4290,6 +4352,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn save_new_makes_the_file_private() {
         let scratch = Scratch::new();
         let path = save_new(&scratch.0, "a.txt", b"x").unwrap();
@@ -4297,6 +4360,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn preview_folders_are_private() {
         let scratch = Scratch::new();
         let root = scratch.0.join("previews");
@@ -4305,6 +4369,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn an_existing_preview_root_is_made_private() {
         use std::os::unix::fs::PermissionsExt;
         let scratch = Scratch::new();
@@ -4334,6 +4399,7 @@ mod tests {
         let dir = previews_in(&root, "a1").unwrap();
         let folder = dir.parent().unwrap();
         assert_eq!(folder, root.join("account-a1"));
+        #[cfg(unix)]
         assert_eq!(
             (mode(&root), mode(folder), mode(&dir)),
             (0o700, 0o700, 0o700)

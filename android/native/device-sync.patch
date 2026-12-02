@@ -1,0 +1,44 @@
+--- a/crates/nimbra-core/src/settings.rs
++++ b/crates/nimbra-core/src/settings.rs
+@@ -467,6 +467,16 @@
+     writer().flush(Instant::now() + Duration::from_secs(3))
+ }
+ 
++/// Commits Android's device-workspace transaction while its Engine settings lock is held.
++/// Drain older writes before the direct write, which reports disk failures to the caller.
++pub fn save_device_transaction(settings: &Settings) -> Result<()> {
++    anyhow::ensure!(flush(), "Timed out waiting for earlier settings writes.");
++    write(settings)?;
++    #[cfg(not(test))]
++    crate::private_net::set_route(settings.picture_route());
++    Ok(())
++}
++
+ fn writer() -> &'static Arc<Latest<Settings>> {
+     static WRITER: OnceLock<Arc<Latest<Settings>>> = OnceLock::new();
+     WRITER.get_or_init(|| Latest::new(write))
+--- a/crates/nimbra-ffi/src/engine.rs
++++ b/crates/nimbra-ffi/src/engine.rs
+@@ -23,6 +23,9 @@
+ use crate::error::{NimbraError, Result};
+ use crate::secrets::{self, SecretStore};
+ use crate::types::*;
++
++#[path = "android_device_sync.rs"]
++mod android_device_sync;
+ 
+ pub(crate) fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+--- a/crates/nimbra-ffi/Cargo.toml
++++ b/crates/nimbra-ffi/Cargo.toml
+@@ -26,9 +26,9 @@
+ anyhow = "1.0.105"
+ chrono = "0.4.45"
+ keyring = "3"
++serde_json = "1.0.154"
+ uniffi = "0.33"
+ 
+ [dev-dependencies]
+ nimbra-core = { path = "../nimbra-core", features = ["test-support"] }
+-serde_json = "1.0.154"
+ url = "2.5.9"

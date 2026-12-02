@@ -14,6 +14,20 @@ use crate::servers::{Secret, Security, Server, Servers};
 use crate::settings::AccountRef;
 use crate::ui::error_callout;
 
+/// Workspace mail sign-in is available in normal configured desktop builds.
+pub(super) fn workspace_providers() -> bool {
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        super::device_window::configured()
+            && std::env::var_os("NIMBRA_DEMO").is_none()
+            && std::env::var_os("NIMBRA_SCREEN").is_none()
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        false
+    }
+}
+
 /// Google's "G", in its colours, for the Continue with Google button. A PNG made from
 /// `assets/google.svg` (`rsvg-convert -h 64 assets/google.svg -o assets/google.png`): GPUI
 /// draws an SVG image with its red and blue swapped.
@@ -340,16 +354,21 @@ impl Nimbra {
         };
         sheet.busy = false;
         match outcome {
-            Checked::Google if self.config.is_some() => {
-                self.close_account_sheet(cx);
-                self.add_google_account(cx);
+            Checked::Google
+                if self.config.is_some()
+                    || (sheet.for_account.is_none() && workspace_providers()) =>
+            {
+                self.continue_with_google(cx);
             }
             Checked::Google | Checked::NoPassword => {
                 sheet.error = Some("Type the account’s password.".into());
                 sheet.retype_password(&mut self.pending_focus, cx);
                 cx.notify();
             }
-            Checked::OAuth("Microsoft") if self.microsoft.is_some() => {
+            Checked::OAuth("Microsoft")
+                if self.microsoft.is_some()
+                    || (sheet.for_account.is_none() && workspace_providers()) =>
+            {
                 self.continue_with_microsoft(cx);
             }
             Checked::OAuth(provider) => {
@@ -406,10 +425,45 @@ impl Nimbra {
         }
     }
 
+    pub(super) fn continue_with_google(&mut self, cx: &mut Context<Self>) {
+        #[cfg(any(target_os = "macos", windows))]
+        if self.try_workspace_provider(super::device_window::Provider::Google, cx) {
+            return;
+        }
+        self.close_account_sheet(cx);
+        self.add_google_account(cx);
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    fn try_workspace_provider(
+        &mut self,
+        provider: super::device_window::Provider,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !workspace_providers()
+            || self
+                .account_sheet
+                .as_ref()
+                .is_some_and(|sheet| sheet.for_account.is_some())
+        {
+            return false;
+        }
+        if self.account_sheet.is_some() {
+            self.close_account_sheet(cx);
+        }
+        let owner = cx.entity();
+        cx.defer(move |cx| super::device_window::open_provider(owner, provider, cx));
+        true
+    }
+
     /// Continue with Microsoft: signs in in the browser (to the address typed, if any),
     /// checks that the mailbox lets Nimbra in over IMAP, and keeps the account. The sheet
     /// stays open, saying what it waits for; closing it drops the sign-in.
     pub(super) fn continue_with_microsoft(&mut self, cx: &mut Context<Self>) {
+        #[cfg(any(target_os = "macos", windows))]
+        if self.try_workspace_provider(super::device_window::Provider::Microsoft, cx) {
+            return;
+        }
         let Some(config) = self.microsoft.clone() else {
             return;
         };
@@ -665,7 +719,7 @@ impl Nimbra {
                     ))
                     .when(!asking_again, |d| {
                         d.child(self.google_button(t, cx).w_full())
-                            .when(self.microsoft.is_some(), |d| {
+                            .when(self.microsoft.is_some() || workspace_providers(), |d| {
                                 d.child(self.microsoft_button(t, cx).w_full())
                             })
                             .child(meta(
@@ -717,7 +771,7 @@ impl Nimbra {
             "Gmail and Google Workspace. You sign in in your browser, with Google.",
             self.google_button(t, cx).into_any_element(),
         )];
-        if self.microsoft.is_some() {
+        if self.microsoft.is_some() || workspace_providers() {
             cards.push(card(
                 "Microsoft",
                 "Outlook.com, Hotmail and Microsoft 365. You sign in in your browser, with Microsoft.",
@@ -775,10 +829,7 @@ impl Nimbra {
             // The logo is added after the label: shown before it.
             .flex_row_reverse()
             .child(gpui::img(GOOGLE_LOGO.clone()).size(dp(16.)).flex_none())
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.close_account_sheet(cx);
-                this.add_google_account(cx);
-            }))
+            .on_click(cx.listener(|this, _, _, cx| this.continue_with_google(cx)))
     }
 
     /// Email, password, the servers when they are shown, what is happening, and the

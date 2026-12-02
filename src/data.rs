@@ -14,6 +14,8 @@ pub use nimbra_core::listing::{Earlier, Header, Row};
 #[derive(Clone, Default)]
 pub struct Mail {
     pub row: Row,
+    /// An editable Scheduled preview gets a new web view when its draft is fetched again.
+    pub scheduled_page: Option<String>,
     pub initials: SharedString,
     pub tone: Tone,
     pub time: SharedString,
@@ -70,6 +72,12 @@ impl From<Row> for Mail {
 }
 
 impl Mail {
+    pub fn html_view_id(&self) -> &str {
+        self.scheduled_page
+            .as_deref()
+            .unwrap_or(&self.header.message_id)
+    }
+
     /// Whether this is the sample data's draft, listed in Drafts (and nowhere else) when
     /// the app shows the sample data.
     pub fn is_sample_draft(&self) -> bool {

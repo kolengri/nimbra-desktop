@@ -197,8 +197,7 @@ fn show(choice: &Choice) {
 fn show(_: &Choice) {}
 
 fn path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    Some(PathBuf::from(home).join("Library/Application Support/Nimbra/app-icon.json"))
+    crate::system::data_file("app-icon.json")
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]

@@ -1,0 +1,14 @@
+<resources>
+    <string name="app_name">Nimbra</string>
+    <string name="device_workspace_title">Account and calendars</string>
+    <string name="device_workspace_opening">Opening workspace…</string>
+    <style name="AppTheme.Base" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:colorAccent">#235C63</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowBackground">#F7F9F8</item>
+        <item name="android:statusBarColor">#F7F9F8</item>
+        <item name="android:navigationBarColor">#F7F9F8</item>
+    </style>
+    <style name="AppTheme" parent="AppTheme.Base" />
+</resources>

@@ -1,0 +1,37 @@
+[package]
+name = "nimbra-device-sync"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "device_sync"
+crate-type = ["rlib", "cdylib"]
+
+[features]
+uniffi = ["dep:uniffi"]
+bindgen = ["uniffi", "uniffi/cli"]
+
+[[bin]]
+name = "device-sync-bindgen"
+path = "src/bin/device-sync-bindgen.rs"
+required-features = ["bindgen"]
+
+[dependencies]
+nimbra-core = { git = "https://github.com/nimbra-mail/core", tag = "v0.1.21" }
+base64 = "0.22"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+uniffi = { version = "0.33", optional = true }
+ureq = { version = "2", features = ["json"] }
+url = "2"
+uuid = { version = "1", features = ["serde", "v4", "v5"] }
+zeroize = "1"
+
+[target.'cfg(target_os = "android")'.dependencies]
+# Android cannot link the private system libcrypto used by SQLCipher.
+rusqlite = { version = "0.43.0", default-features = false, features = ["bundled-sqlcipher-vendored-openssl"] }
+
+[dev-dependencies]
+keyring = "3"

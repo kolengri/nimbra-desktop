@@ -19,7 +19,7 @@ use crate::leaving::{self, End, Leaving, SavedAs, Steps, Underway};
 use crate::mail::{self, View};
 use crate::rich::{self, Block, Kind};
 use crate::scheduled::{self, Outcome, Scheduled};
-use crate::sending::{Job, QueuedMail, Stage};
+use crate::sending::{DeliveryClient, Job, QueuedMail, Stage};
 use crate::theme::{Accent, SERIF, Theme, Tone, c, fade, gradient};
 use crate::toast::{self, Toast};
 use crate::ui::{
@@ -44,6 +44,16 @@ mod add_account;
 use add_account::AccountSheet;
 pub(crate) use add_account::link_bindings as account_link_bindings;
 
+#[cfg(any(target_os = "macos", windows))]
+#[path = "device_profile.rs"]
+mod device_profile;
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) use device_profile::workspace_store_name;
+
+#[cfg(any(target_os = "macos", windows))]
+#[path = "device_window.rs"]
+mod device_window;
+
 #[path = "settings_window.rs"]
 mod settings_window;
 use settings_window::SettingsWindow;
@@ -52,6 +62,12 @@ use settings_window::SettingsWindow;
 mod composer;
 pub(crate) use composer::pill_bindings as compose_pill_bindings;
 use composer::*;
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[path = "mcp_native.rs"]
+mod mcp_native;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub(crate) use mcp_native::{AssistantAccess, install as install_mcp};
 
 #[path = "outgoing.rs"]
 mod outgoing;
@@ -66,6 +82,8 @@ use menus::*;
 
 #[path = "accounts.rs"]
 mod accounts;
+#[path = "broker_local.rs"]
+mod broker_local;
 
 #[path = "apple_contacts.rs"]
 mod apple_contacts;
@@ -262,6 +280,7 @@ enum Status {
     Loading,
     Ready,
     Failed(SharedString),
+    ReconnectMailbox,
 }
 
 /// Something that needs a yes before it happens.
@@ -502,6 +521,7 @@ pub struct Nimbra {
     /// Changes to other mailboxes than the one on screen, until they list them (`pending`).
     pending: crate::pending::Pending,
     /// The formatted message editor (a web view), made the first time it is needed.
+    editor_request: Option<crate::editor::Request>,
     editor: Option<std::rc::Rc<crate::editor::EditorView>>,
     /// No editor on this system: composers use the plain line fields.
     editor_failed: bool,
@@ -560,6 +580,13 @@ pub struct Nimbra {
     signature_choices: Vec<SignatureChoice>,
     /// Connections to the signed-in accounts that are not the one shown (by account id).
     others: HashMap<String, Arc<mail::Client>>,
+    broker_accounts: HashMap<String, Arc<mail::Client>>,
+    broker_session: Option<mail_oauth::BrokerSession>,
+    broker_user: Option<String>,
+    broker_epoch: u64,
+    broker_grants: HashMap<String, broker_local::Grant>,
+    delivery_clients: HashMap<String, DeliveryClient>,
+    reconnect_direct: Option<String>,
     /// Unread inbox conversations per account (for All inboxes and the Accounts list).
     account_unread: HashMap<String, u32>,
     /// Conversations open in windows of their own.
@@ -583,19 +610,23 @@ pub struct Nimbra {
     sending_scheduled: HashSet<String>,
     /// The other accounts' send-later lists, as last read, by the account keeping each.
     scheduled_away: HashMap<String, Vec<Scheduled>>,
-    /// The drafts of the scheduled messages, by (account, draft id), for Scheduled's rows.
-    scheduled_drafts: HashMap<(String, String), mail::Draft>,
-    /// Drafts being fetched for that, or that could not be (not asked again).
-    scheduled_fetching: HashSet<(String, String)>,
+    /// The current owner's preview or outstanding request for each scheduled provider draft.
+    scheduled_drafts: crate::scheduled_box::Previews,
     /// What Scheduled was last drawn from (`scheduled_changed`).
-    waiting_shown: Vec<(String, String, i64)>,
+    waiting_shown: Vec<crate::scheduled_box::Waiting>,
     /// A schedule just cancelled, by the account keeping it: what Undo puts back.
     undo_unscheduled: Option<(String, Scheduled)>,
-    /// The scheduled message Change time's menu is open for: (account, draft id).
-    rescheduling: Option<(String, String)>,
+    /// The schedule whose Change time menu is open.
+    rescheduling: Option<crate::scheduled_box::Waiting>,
     schedule_watch: bool,
     /// The account shown: "" for the first one, else its id (see `mail::is_account_id`).
     account_id: String,
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    mcp_access: crate::mcp::Access,
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    mcp_calendar: crate::mcp::calendar::CalendarAccess,
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    mcp_prompt_open: bool,
     /// Bumped on every account switch, so answers for the previous account are dropped.
     account_gen: u64,
     /// Gmail could not be reached the last time we tried.
@@ -905,7 +936,7 @@ pub struct Nimbra {
     /// The open thread's emails in their own formatting, one web view per open message.
     mail_views: crate::mail_views::MailViews,
     /// The hidden web view that print jobs are laid out in, always light.
-    print_view: Option<HtmlView>,
+    print_view: Option<crate::native_child::Child<std::rc::Rc<HtmlView>>>,
     /// The thread the original view last showed, so another starts with its own images
     /// setting.
     html_shown: Option<String>,
@@ -1037,6 +1068,10 @@ pub struct Nimbra {
     forward: Vec<usize>,
 }
 
+fn sample_mail(explicit: bool, saved: bool, workspace: bool, google_config: bool) -> bool {
+    explicit || (!saved && !workspace && !google_config)
+}
+
 impl Nimbra {
     pub fn new(cx: &mut Context<Self>) -> Self {
         // NIMBRA_SCREEN=palette|zero and NIMBRA_THEME=light open the sample data in a given
@@ -1055,16 +1090,19 @@ impl Nimbra {
         let (print_events, print_incoming) = futures::channel::mpsc::unbounded();
         let (wake_pictures, pictures_noted) = futures::channel::mpsc::unbounded();
         let mut settings = crate::settings::load();
+        let saved_mailboxes = !settings.accounts.is_empty();
+        settings
+            .accounts
+            .retain(|account| !nimbra_core::broker::is_linked(account));
         crate::ui::set_zoom(settings.zoom());
         crate::usage::opened(settings.usage_counts);
         // Screenshots show the sample account with signatures of its own.
         if !screen.is_empty() && settings.accounts.is_empty() && settings.signatures.is_empty() {
             sample_signatures(&mut settings);
         }
-        // Without Google's sign-in set up, an account with its own servers still opens: the
-        // sample mail is only for when there is nothing else to show.
-        let demo =
-            sample || (config.is_none() && !settings.accounts.iter().any(|a| a.servers.is_some()));
+        // A configured workspace can connect a new mailbox without a desktop OAuth registration.
+        let workspace_welcome = settings.accounts.is_empty() && add_account::workspace_providers();
+        let demo = sample_mail(sample, saved_mailboxes, workspace_welcome, config.is_some());
         let mails = if demo { inbox() } else { Vec::new() };
         // Sample data never asks the network or the real store for pictures.
         let picture_lookup: Arc<dyn pictures::Lookup> = if demo {
@@ -1190,6 +1228,12 @@ impl Nimbra {
             open_when_listed: None,
             search_opened: None,
             account_id: String::new(),
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            mcp_access: Default::default(),
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            mcp_calendar: Default::default(),
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            mcp_prompt_open: false,
             account_gen: 0,
             offline: false,
             outbox: Outbox::default(),
@@ -1270,6 +1314,7 @@ impl Nimbra {
             new_label: None,
             _new_label_subscription: None,
             move_targets: Vec::new(),
+            editor_request: None,
             editor: None,
             editor_failed: false,
             editor_ready: false,
@@ -1284,6 +1329,13 @@ impl Nimbra {
             message_windows: Vec::new(),
             pending_notes: Vec::new(),
             others: HashMap::new(),
+            broker_accounts: HashMap::new(),
+            broker_session: None,
+            broker_user: None,
+            broker_epoch: 0,
+            broker_grants: HashMap::new(),
+            delivery_clients: HashMap::new(),
+            reconnect_direct: None,
             account_unread: HashMap::new(),
             every_labels: Vec::new(),
             account_labels: HashMap::new(),
@@ -1316,8 +1368,7 @@ impl Nimbra {
             scheduled: Vec::new(),
             sending_scheduled: HashSet::new(),
             scheduled_away: HashMap::new(),
-            scheduled_drafts: HashMap::new(),
-            scheduled_fetching: HashSet::new(),
+            scheduled_drafts: Default::default(),
             waiting_shown: Vec::new(),
             undo_unscheduled: None,
             rescheduling: None,
@@ -1751,20 +1802,16 @@ impl Nimbra {
         {
             this.account_id = active;
         }
-        // No Google sign-in to use: show an account with its own servers instead.
-        if this.config.is_none()
-            && !this.is_demo()
-            && this.servers_of(&this.account_id).is_none()
-            && let Some(id) = this
-                .settings
-                .accounts
-                .iter()
-                .find(|a| a.servers.is_some())
-                .map(|a| a.id.clone())
+        if !this
+            .settings
+            .accounts
+            .iter()
+            .any(|a| a.id == this.account_id)
+            && let Some(first) = this.settings.accounts.first()
         {
-            this.account_id = id;
+            this.account_id.clone_from(&first.id);
         }
-        if this.config.is_some() || (!this.is_demo() && this.own_servers()) {
+        if !this.is_demo() && (this.config.is_some() || !this.settings.accounts.is_empty()) {
             this.status = Status::Loading;
             this.inbox_saved_empty =
                 crate::store::Store::saved_empty(&this.account_id, &record(View::Inbox));
@@ -2399,6 +2446,20 @@ impl Nimbra {
     }
 
     fn fail(&mut self, error: anyhow::Error, cx: &mut Context<Self>) {
+        if let Some(denial) = accounts::broker_denial(
+            &error,
+            &self.account_id,
+            &self.broker_grants,
+            &self.broker_accounts,
+        ) {
+            if denial != accounts::BrokerDenial::Retired {
+                let reason = SharedString::from("Reconnect this mailbox in the Nimbra workspace.");
+                denial.update_status(&mut self.status);
+                self.notice = Some(reason);
+                cx.notify();
+            }
+            return;
+        }
         // Offline is a state, not an error: keep showing what is here, and catch up later.
         if error.is::<mail::Offline>() {
             if self.mails.is_empty() && !matches!(self.status, Status::Ready) {
@@ -2837,7 +2898,21 @@ impl Nimbra {
         let own_servers = servers.is_some();
         let gmail_password = servers.is_some_and(|s| s.is_gmail());
         let microsoft = self.is_microsoft(&self.account_id);
+        let welcome = self.status == Status::SignedOut && self.settings.accounts.is_empty();
+        let workspace_welcome = welcome && add_account::workspace_providers();
+        let direct_unconfigured = !welcome
+            && self.status == Status::SignedOut
+            && (microsoft && self.microsoft.is_none() || !own_servers && self.config.is_none());
         let (title, message, action): (&str, SharedString, Option<&str>) = match &self.status {
+            Status::SignedOut if direct_unconfigured => (
+                "Reconnect your mailbox",
+                if add_account::workspace_providers() {
+                    "Reconnect the same provider address to continue with the mail and drafts saved on this device.".into()
+                } else {
+                    "Set up the desktop OAuth registration for this provider in oauth.env and restart Nimbra. Your mailbox and drafts are still on this device.".into()
+                },
+                add_account::workspace_providers().then_some("Reconnect"),
+            ),
             Status::SignedOut if microsoft => (
                 "Sign in again",
                 "Microsoft ended this account’s sign-in. Nimbra opens Microsoft in your \
@@ -2864,6 +2939,11 @@ impl Nimbra {
                     .into(),
                 Some("Sign in"),
             ),
+            Status::SignedOut if workspace_welcome => (
+                "Connect your inbox",
+                "Sign in to your Nimbra profile to connect Gmail or Outlook.".into(),
+                Some("Continue with Google"),
+            ),
             Status::SignedOut => (
                 "Connect your inbox",
                 "Nimbra opens Google in your browser to sign in. It can read and archive \
@@ -2876,6 +2956,11 @@ impl Nimbra {
                 "Waiting for Google",
                 "Finish signing in in your browser, then come back here.".into(),
                 None,
+            ),
+            Status::ReconnectMailbox => (
+                "Mailbox disconnected",
+                "Open your Nimbra workspace to reconnect this mailbox.".into(),
+                Some("Account and calendars"),
             ),
             Status::Failed(reason) => ("Something went wrong", reason.clone(), Some("Try again")),
             _ if self.waiting_for_keychain() => {
@@ -2891,7 +2976,6 @@ impl Nimbra {
         };
         // The first thing a new user sees (signed out, no account yet): the icon, and the
         // screen coming in one part after another.
-        let welcome = self.status == Status::SignedOut && self.settings.accounts.is_empty();
         let motion = welcome && !crate::system::reduces_motion();
         // A new user's very first look: a hello with the animation (once, ever).
         if welcome && !self.settings.welcomed {
@@ -2917,8 +3001,16 @@ impl Nimbra {
                     button(t, ButtonKind::Primary, label, None)
                         .id("status-action")
                         .press_soft()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if matches!(this.status, Status::Failed(_)) {
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.status == Status::ReconnectMailbox {
+                                #[cfg(any(target_os = "macos", windows))]
+                                {
+                                    let owner = cx.entity();
+                                    cx.defer(move |cx| device_window::open(owner, cx));
+                                }
+                            } else if workspace_welcome {
+                                this.continue_with_google(cx);
+                            } else if matches!(this.status, Status::Failed(_)) {
                                 this.try_again(cx);
                             } else {
                                 this.sign_in(cx);
@@ -2927,6 +3019,16 @@ impl Nimbra {
                     "status-action",
                     true,
                 ))
+                .when(workspace_welcome, |d| {
+                    d.child(
+                        button(t, ButtonKind::Secondary, "Continue with Microsoft", None)
+                            .id("status-microsoft")
+                            .press_soft()
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.continue_with_microsoft(cx)),
+                            ),
+                    )
+                })
                 // Signed out of Gmail (or never in): any other address works too.
                 .when(self.status == Status::SignedOut && !own_servers, |d| {
                     d.child(
@@ -3047,6 +3149,8 @@ impl Nimbra {
         // Every window draws at the interface zoom.
         crate::ui::apply_zoom(window);
         if self._activation.is_none() {
+            #[cfg(any(target_os = "macos", windows))]
+            device_window::start_background(cx);
             self._activation = Some(cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
                     this.apple_contacts_activated(cx);
@@ -3134,7 +3238,7 @@ impl Nimbra {
         }
         self.last_frame = Some(now);
         self.roll_day(cx);
-        self.sync_html_view(window);
+        self.sync_html_view(window, cx);
         if !composing_elsewhere {
             self.sync_editor(window, cx);
         }
